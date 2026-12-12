@@ -1,0 +1,37 @@
+site_name: AXIOM Documentation
+site_url: https://axiomofficial.github.io/axiom-docs/
+repo_url: https://github.com/AxiomOfficial/axiom-docs
+use_directory_urls: true
+theme:
+  name: mkdocs
+  navigation_depth: 3
+  highlightjs: true
+plugins:
+  - search
+markdown_extensions:
+  - fenced_code
+  - tables
+  - admonition
+  - toc:
+      permalink: true
+extra_css: [assets/axiom.css]
+extra_javascript: [assets/version.js]
+nav:
+  - Versions: index.md
+  - "0.0.3-dev.4":
+      - "Start here": 0.0.3-dev.4/index.md
+      - "Getting started": 0.0.3-dev.4/getting-started.md
+      - "Application language": 0.0.3-dev.4/application-language.md
+      - "Queries and relationships": 0.0.3-dev.4/queries-and-relationships.md
+      - "Your first feature": 0.0.3-dev.4/customer-feature.md
+      - "Modules": 0.0.3-dev.4/modules.md
+      - "Frontend": 0.0.3-dev.4/pages-and-client.md
+      - "Error pages": 0.0.3-dev.4/error-pages.md
+      - "Inline development": 0.0.3-dev.4/inline-development.md
+      - "Native authentication": 0.0.3-dev.4/native-authentication.md
+      - "Mail and templates": 0.0.3-dev.4/mail-and-templates.md
+      - "Architecture": 0.0.3-dev.4/architecture.md
+      - "Services": 0.0.3-dev.4/services.md
+      - "Uploads and registration": 0.0.3-dev.4/uploads-and-registration.md
+      - "Configuration reference": 0.0.3-dev.4/configuration.md
+      - "Testing and deployment": 0.0.3-dev.4/build-and-deploy.md
