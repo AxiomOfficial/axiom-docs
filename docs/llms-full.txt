@@ -1,6 +1,6 @@
 
 
-# Source: 0.0.3-dev.4/application-language.md
+# Source: 0.0.3-dev.5/application-language.md
 
 # How `app.ax` works
 
@@ -211,7 +211,7 @@ unbounded execution are not supported. Calls cannot expand caller authority.
 [operational configuration](configuration.md) complete the application model.
 
 
-# Source: 0.0.3-dev.4/architecture.md
+# Source: 0.0.3-dev.5/architecture.md
 
 # Application lifecycle and security model
 
@@ -304,7 +304,7 @@ backups/restore, supervision and monitoring independently of application UI.
 See [deployment and updates](build-and-deploy.md).
 
 
-# Source: 0.0.3-dev.4/build-and-deploy.md
+# Source: 0.0.3-dev.5/build-and-deploy.md
 
 # Test, build, deploy and update
 
@@ -449,38 +449,37 @@ run check/tests/browser checks, then build a new output directory. UI/business-o
 changes normally retain schema; deploy/restart the new process with the same
 compatible data and private key. Do not edit generated plans, SQL receipts or hashes.
 
-For a supported PostgreSQL nullable-field addition, registration policy change,
-or upload size/quota/retention change:
+For reviewed changes on PostgreSQL, SQLite or MySQL:
 
 ```sh
-axiom schema-diff --from /path/to/previous/plan.json --output migrations/change.json
-# Review proposal, SQL, blocked reasons and approval value.
+axiom schema-diff --from /path/to/previous/plan.json --driver sqlite --name add-label --output migrations/change.json
+# Review up/down SQL, snapshots, blocked reasons and approval value.
 axiom migrate --profile production --proposal migrations/change.json --approve PROPOSAL_APPROVAL
+axiom migrate --profile production --status
 ```
 
-`schema-diff` currently selects the development-config backend and supports only
-PostgreSQL proposals; keep that provider selection consistent when preparing one.
-SQLite/MySQL proposals are unavailable: inspect selected backend SQL/hash and use
-explicit approved migrate for conservative nullable non-reference additions,
-registration policy/default role, and upload size/quota/retention changes. Existing
-user roles and stored object expirations are retained. Asset type/verification/owner
-changes need separate review and possible re-verification; see the [upload guide](uploads-and-registration.md).
-Other entity/type/policy/index/authority changes require separately reviewed work
-and are blocked by the supplied migration tooling. Do not wipe data to bypass it.
-MySQL DDL is not transactional; stop writers and handle partial failures explicitly.
+Choose the actual deployment driver. Nullable non-reference additions and supported
+policy/metadata changes are generated automatically; other changes require complete
+reviewed custom SQL via `schema-diff --up FILE --down FILE`. Rollbacks use `migrate
+--down` with the older target application source; dropping columns/custom scripts
+require `--allow-data-loss`. See [database migrations](database-migrations.md) for
+working commands, custom backfills, data-only seeds and failure recovery.
+MySQL DDL is not transactional: failures retain an incomplete fingerprint and block
+old/new application startup until operator recovery. There is no automatic
+cross-provider conversion, backup command or zero-downtime migration coordinator.
 
 Drain/stop the old process around migration and deploy matching schema/executable.
 Restart, smoke-test and retain migration history. Restoring an older executable is
-safe only with a compatible schema/data contract; there is no automatic database
-rollback or cross-provider migration. Pending outbox work and its private key must
+safe only with a compatible schema/data contract; reviewed database rollback must
+be applied explicitly. Pending outbox work and its private key must
 survive restarts; ambiguous external outcomes still need reconciliation.
 
 
-# Source: 0.0.3-dev.4/configuration.md
+# Source: 0.0.3-dev.5/configuration.md
 
 # Configuration reference
 
-This is the complete schema-2 application configuration surface for 0.0.3-dev.4.
+This is the complete schema-2 application configuration surface for 0.0.3-dev.5.
 Keys are TOML, case-sensitive; unknown keys fail. `.ax` declares capabilities and
 security contracts. TOML selects providers/settings and cannot grant permissions.
 New standard projects explicitly select SQLite/native plus internal services;
@@ -766,7 +765,7 @@ See `axiom COMMAND --help` for CLI options and [services](services.md) for which
 credentials are actually required by each active capability.
 
 
-# Source: 0.0.3-dev.4/customer-feature.md
+# Source: 0.0.3-dev.5/customer-feature.md
 
 # Build a customer feature from scratch
 
@@ -964,7 +963,247 @@ When ready, follow [build/deploy/update](build-and-deploy.md). Do not deploy thi
 local HTTP/log-mail profile to the internet as production.
 
 
-# Source: 0.0.3-dev.4/error-pages.md
+# Source: 0.0.3-dev.5/database-migrations.md
+
+# Database migrations, rollback and seeds
+
+This guide describes the reviewed migration format in 0.0.3-dev.5. PostgreSQL,
+SQLite and MySQL use the same commands and review format, with provider-specific
+SQL. Run `axiom migrate --help` for options. Nothing runs merely because a file
+appears in `migrations/`.
+
+## What is implemented
+
+| Capability | Current behavior |
+|---|---|
+| First database | Explicit approved initialization; SQLite development can initialize a new owned file |
+| Nullable non-reference columns | Generate forward `ADD COLUMN` and reverse `DROP COLUMN` SQL |
+| Registration defaults and compatible metadata changes | Reviewed policy/fingerprint updates; existing accounts retain roles |
+| Renames, required fields, backfills, indexes, references, entity/policy changes | Supply complete custom SQL; these are blocked by automatic planning |
+| Rollback | Apply the retained proposal's `down` direction against the older compiled application |
+| History | `migrate --status` reports fingerprint and up to 1000 recorded migration events |
+| Seed/data-only scripts | Custom reviewed migrations; history prevents rerunning the same applied direction |
+| Backups/restores | Operator responsibility using database/file backup tools; no AXIOM backup/restore command |
+| Provider conversion or framework schema-generator upgrades | No automatic conversion or upgrade planner |
+| Apply a directory of migrations | No automatic ordering, discovery or batch runner |
+| Online schema updates | No zero-downtime migration protocol; stop/drain application processes and workers |
+
+Initial setup and legacy PostgreSQL proposal files do not create history entries.
+The current `schema-diff` format records successful up/down applications. Older
+SQLite/MySQL conservative update commands also use the new executor and record
+forward history, but do not generate rollback SQL. Keep your review files in
+version control; the database history does not replace those files or a backup.
+
+## Prepare a nullable field addition
+
+Start with an existing migrated application. Save its old executable, source,
+configuration and emitted `plan.json` **before editing the model**. Keep the old
+build outside the next build's output directory. For example:
+
+```sh
+axiom build --emit-only --profile development --output /tmp/my-app-before
+mkdir -p migrations
+cp /tmp/my-app-before/plan.json migrations/before-plan.json
+```
+
+Suppose the existing declaration is:
+
+```axiom
+entity Customer {
+    name: text(1,120);
+    read [member];
+    create [member];
+}
+```
+
+Add a nullable field to your declaration in `app.ax` (or an imported `.ax` file):
+
+```axiom
+entity Customer {
+    name: text(1,120);
+    label: text(1,80)?;
+    read [member];
+    create [member];
+}
+```
+
+Keep all other declarations. Check/test your changed application, then generate
+a proposal. Specify the production provider explicitly when development uses a
+different provider:
+
+```sh
+axiom check
+axiom schema-diff --from migrations/before-plan.json \
+  --driver sqlite --name add-customer-label --output migrations/add-label.json
+```
+
+Choose `postgresql`, `sqlite` or `mysql`. The default is the development-config
+provider. This command does not connect to a database. It writes snapshots,
+starting/target fingerprints, `up`, `down`, change descriptions, blocked reasons,
+data-loss notices and an `approval` hash. Review the entire file. A blocked file
+is saved for inspection but the command exits unsuccessfully and cannot be applied.
+Snapshots must use the current compiler's schema generator; generator differences
+require a separately reviewed framework upgrade, not this automatic planner.
+
+Record the `approval` value printed by the command. Stop the application's server
+and background workers, take/verify a backup, then apply with the same provider
+selected in the production configuration:
+
+```sh
+axiom migrate --profile production --proposal migrations/add-label.json \
+  --approve APPROVAL_FROM_PROPOSAL
+axiom migrate --profile production --status
+```
+
+`APPROVAL_FROM_PROPOSAL` is a placeholder for the exact hash. Use `--profile
+development` to rehearse against your development database. PostgreSQL/MySQL need
+the explicit migration-owner connection; runtime credentials must remain
+restricted. SQLite uses its private owned file and receipt. `--status` uses the
+same operator authority and reports JSON; it does not apply SQL.
+
+Build and deploy the matching executable, start it, and smoke-test authenticated
+reads/writes. Old executables refuse incompatible schema fingerprints. This is a
+compatibility gate, not an online migration coordinator: stop every process that
+can write data or execute background work before running migrations.
+
+## Roll back a reviewed change
+
+Stop the server/workers. Check out the previous application source into a separate
+checkout, with the same provider configuration and private database authority.
+Retain the original migration JSON. Compile **the old target application**, then
+apply that file with `--down`:
+
+```sh
+# Run from the old application's checkout, pointing at the same database.
+axiom check
+axiom migrate --profile production --proposal /absolute/path/migrations/add-label.json \
+  --approve ORIGINAL_APPROVAL --down --allow-data-loss
+```
+
+Dropping `label` removes every value written into that field. That is why this
+rollback requires `--allow-data-loss`. Rollback preserves other rows; it does not
+restore lost field values or undo external effects. Restart the older executable
+only after the rollback succeeds. A migration with no supplied custom `down`
+script cannot be rolled back through this command.
+
+Approval covers both directions and their snapshots. Modifying a proposal after
+review invalidates its hash. Regenerate/review it rather than editing a hash or
+changing `_axiom_schema` manually.
+
+## Custom schema changes and backfills
+
+Automatic planning deliberately does not infer renames, required-field backfills,
+references, tables, policies or index changes. For those changes, write reviewed
+SQL for the chosen provider and pass the files to the planner. SQL files must be
+UTF-8, at most 4 MiB each, without NUL bytes. The CLI accepts proposals up to 16 MiB.
+
+For example, after adding `label: text(1,80);` as a **required** field, SQLite can
+populate existing rows through `migrations/label-up.sql`:
+
+```sql
+ALTER TABLE "Customer" ADD COLUMN "label" TEXT NOT NULL DEFAULT 'Uncategorised'
+    CHECK(length("label") BETWEEN 1 AND 80);
+```
+
+The temporary schema default remains in SQLite; AXIOM's actions still require
+that field for newly created customers. If you need to remove the physical
+default, supply an explicit table rebuild that preserves every index, constraint
+and AXIOM trigger. Compare the old/new emitted backend SQL to identify these.
+`migrations/label-down.sql`:
+
+```sql
+ALTER TABLE "Customer" DROP COLUMN "label";
+```
+
+Generate and review the complete proposal:
+
+```sh
+axiom schema-diff --from migrations/before-plan.json --driver sqlite \
+  --name required-label --up migrations/label-up.sql --down migrations/label-down.sql \
+  --output migrations/required-label.json
+axiom migrate --profile production --proposal migrations/required-label.json \
+  --approve APPROVAL_FROM_PROPOSAL --allow-data-loss
+```
+
+All custom SQL directions require `--allow-data-loss`, conservatively, because
+AXIOM cannot infer their full effects. Custom SQL is trusted, privileged operator
+code. The planner hashes the scripts and validates the target application; it
+**does not prove** that your SQL implements the target physical schema. You own
+all data transforms, constraints, grants, RLS policies, indexes, invalidation
+triggers and relationships needed by the new model. The executor updates its
+fingerprint and, on SQLite/MySQL, stored plan/security metadata after the SQL.
+Do not modify internal metadata directly in your scripts.
+
+Do not put `BEGIN`, `COMMIT`, `ROLLBACK`, session commands or database selection
+in scripts; the executor controls them. Nested/executable comments are rejected
+because providers interpret them differently. PostgreSQL function bodies can
+use dollar quoting; the database still enforces transaction restrictions.
+Rehearse against a restored copy and test real application permissions and
+operations before applying the reviewed file to production.
+
+## Repeatable seed/data-only migrations
+
+Use the same workflow without changing the application schema. For example,
+create `migrations/normalise-up.sql`:
+
+```sql
+-- normalise-up.sql (SQLite example)
+UPDATE "Customer" SET "name" = trim("name");
+```
+
+Whitespace removed by this script cannot be recovered from the database. Supply
+a genuine inverse only when one exists; an empty down file is not a rollback.
+Generate a one-way reviewed migration instead:
+
+```sh
+axiom schema-diff --from migrations/before-plan.json --driver sqlite \
+  --name normalise-customer-names --up migrations/normalise-up.sql \
+  --output migrations/normalise.json
+axiom migrate --profile production --proposal migrations/normalise.json \
+  --approve APPROVAL_FROM_PROPOSAL --allow-data-loss
+```
+
+When source and target fingerprints are equal, the same proposal's already
+applied direction is skipped using history. After a real `down`, `up` can run
+again. This is local migration idempotency; it does not make external API calls
+or email delivery exactly once. Seeds must also preserve tenancy, references,
+validation rules and authorization. PostgreSQL FORCE RLS still applies unless
+the migration account has appropriate operator authority.
+
+## Failures, backups and recovery
+
+PostgreSQL executes reviewed SQL, its fingerprint update and history entry in
+one transaction. SQLite does the same under an immediate writer transaction
+and checks foreign keys before commit. Failed SQL rolls back schema/data/history;
+failed attempts are not persisted in these two providers. An empty history table
+may still be initialized before a later SQL failure. SQLite's private
+ownership receipt is updated after commit; a receipt write failure is reported
+as **committed**, so do not blindly rerun or assume the database rolled back.
+
+MySQL DDL can commit implicitly. Before executing SQL, AXIOM commits an
+`incomplete:UUID` fingerprint and `running` history event under its migration lock.
+Success stores the target fingerprint and `applied` history; failure retains an
+incomplete fingerprint and marks `failed` when possible. A crash can leave
+`running`. Both old/new executables reject the incomplete fingerprint. Later
+migrations are blocked pending operator recovery. Earlier DDL/data may already
+have committed; MySQL rollback cannot undo it. Capture the error/status, inspect
+the physical schema and restore the verified backup or perform a separately
+reviewed operator recovery. There is no force/retry/reset-fingerprint command.
+
+Take a consistent backup of the database plus private authentication/mail key,
+local objects or external object store, operational configuration and matching
+source/executable. A DB-only restore can leave missing files or unreadable
+queued authentication mail. Use your PostgreSQL/MySQL backup tools, or SQLite's
+online backup/VACUUM INTO facility with a protected destination. Copying only an
+open SQLite main file can lose WAL changes; never treat that as a full backup.
+Test restoring into a separate environment before relying on the backup.
+
+Cross-provider conversion and automatic framework-internal schema upgrades
+remain unimplemented. Do not change a provider string, wipe production data or
+forge metadata to bypass an incompatible schema.
+
+
+# Source: 0.0.3-dev.5/error-pages.md
 
 # Authored error pages
 
@@ -1031,7 +1270,7 @@ application-owned form validation/loading controls. Those controls remain editab
 HTML/client code. Author explicit pages and policies for normal application flows.
 
 
-# Source: 0.0.3-dev.4/getting-started.md
+# Source: 0.0.3-dev.5/getting-started.md
 
 # Getting started
 
@@ -1137,12 +1376,12 @@ and enable WAL. See [configuration](configuration.md) for profiles and secrets,
 and [build/deploy](build-and-deploy.md) for release commands.
 
 
-# Source: 0.0.3-dev.4/index.md
+# Source: 0.0.3-dev.5/index.md
 
 # AXIOM application developer guide
 
 These official versioned guides document the public language, CLI
-and service/configuration contracts for 0.0.3-dev.4. It requires no framework-source
+and service/configuration contracts for 0.0.3-dev.5. It requires no framework-source
 checkout and contains no operator credentials or private repository links.
 
 | What you want to do | Read |
@@ -1161,6 +1400,7 @@ checkout and contains no operator credentials or private repository links.
 | Understand compilation, runtime and security boundaries | [Application architecture](architecture.md) |
 | Choose database, auth, sessions, storage, mail and workers | [Services](services.md) |
 | Look up supported keys, defaults, values and secret handling | [Configuration reference](configuration.md) |
+| Review database changes, rollback and seed data | [Database migrations](database-migrations.md) |
 | Test, build, deploy and change an existing app | [Build and deploy](build-and-deploy.md) |
 
 You write your model, policies, constraints, actions, templates, styles, trusted
@@ -1177,10 +1417,10 @@ revokes server access; policies and authenticated server actions do that.
 
 SQLite/MySQL reject multi-entity workflows and arithmetic SQL predicates; use
 PostgreSQL for those features. OIDC and built-in audit/job administration HTML
-are PostgreSQL-only. Portable migrations allow initial setup and conservative
-nullable non-reference additions and reviewed registration or upload size/quota/retention
-changes; portable proposal files and cross-provider data
-migration are unavailable. Reactive updates fetch authorized full SSR HTML;
+are PostgreSQL-only. Reviewed migration proposals, custom SQL, history and explicit rollback work on
+all three providers. Automatic planning covers conservative nullable additions and
+compatible policy/metadata changes; broader changes need complete operator-authored
+SQL. Automatic provider conversion, backups and online migrations are unavailable. Reactive updates fetch authorized full SSR HTML;
 server-push subscriptions are not implemented. MFA/passkeys/social login are not
 implemented. See [service boundaries](services.md) before choosing a provider.
 
@@ -1191,7 +1431,7 @@ SDK implementation is available to someone performing a native build. Do not
 store secrets in generated code or treat that directory as confidential.
 
 
-# Source: 0.0.3-dev.4/inline-development.md
+# Source: 0.0.3-dev.5/inline-development.md
 
 # Inline and modular application development
 
@@ -1373,7 +1613,7 @@ Library declarations may also be namespaced through module imports; their emitte
 asset paths include that qualified name. External vendored files remain supported.
 
 
-# Source: 0.0.3-dev.4/mail-and-templates.md
+# Source: 0.0.3-dev.5/mail-and-templates.md
 
 # Branded mail and reusable templates
 
@@ -1561,7 +1801,7 @@ no production mail inbox route or unauthenticated application mailbox. Keep the
 printed URL private; Ctrl-C terminates the tool and invalidates its session.
 
 
-# Source: 0.0.3-dev.4/modules.md
+# Source: 0.0.3-dev.5/modules.md
 
 # Single-file and modular applications
 
@@ -1728,11 +1968,11 @@ or collisions. There is no mandatory `models/`, `controllers/` or API directory.
 Run the same `check`, `test`, `dev`, `build` and migration commands for either style.
 
 
-# Source: 0.0.3-dev.4/native-authentication.md
+# Source: 0.0.3-dev.5/native-authentication.md
 
 # Native authentication reference
 
-This reference describes the current 0.0.3-dev.4 source update. Older archives can
+This reference describes the current 0.0.3-dev.5 source update. Older archives can
 contain a different parser. Native authentication runs on SQLite, MySQL and
 PostgreSQL; OIDC remains a separately configured PostgreSQL adapter.
 
@@ -2136,7 +2376,7 @@ validated membership selection and session rotation. The API returns only active
 memberships for the current user; it does not list all tenants.
 
 
-# Source: 0.0.3-dev.4/pages-and-client.md
+# Source: 0.0.3-dev.5/pages-and-client.md
 
 # Pages, layouts, components and optional JavaScript
 
@@ -2298,7 +2538,7 @@ Authored [HTTP error pages](error-pages.md) use the same HTML and component engi
 with status/path bindings and a database-independent rendering context.
 
 
-# Source: 0.0.3-dev.4/queries-and-relationships.md
+# Source: 0.0.3-dev.5/queries-and-relationships.md
 
 # Queries and relationships
 
@@ -2642,7 +2882,7 @@ supplies checked queries, sessions, policy enforcement, transaction/reference
 validation, action transport, escaping and reactive page refreshes.
 
 
-# Source: 0.0.3-dev.4/services.md
+# Source: 0.0.3-dev.5/services.md
 
 # Available application services
 
@@ -2693,8 +2933,10 @@ trusted DB/file operator is outside that boundary. This is not an independent
 PostgreSQL-style RLS defense. Portable writes serialize through a global guard and
 cache invalidation uses a global revision. Portable workflows/arithmetic SQL
 predicates and OIDC are rejected; User/Membership references are self/current
-membership only. Portable migrations support initialization, safe nullable additions and reviewed
-registration or upload size/quota/retention changes.
+membership only. All three providers support reviewed up/down proposal files, custom operator SQL,
+forward history and explicit rollback. Automatic planning remains conservative:
+nullable non-reference additions and compatible policy/metadata changes. See
+[database migrations](database-migrations.md) for boundaries and recovery.
 
 ## Native authentication and sessions
 
@@ -2854,7 +3096,7 @@ your responsibility with stderr. No cloud service auto-provisioner, public mailb
 external queue provider or privileged plug-in loader is included.
 
 
-# Source: 0.0.3-dev.4/uploads-and-registration.md
+# Source: 0.0.3-dev.5/uploads-and-registration.md
 
 # Flexible uploads and registration
 
@@ -3063,9 +3305,10 @@ SQLite/MySQL bind these policies into their security fingerprint and require
 explicit approved migration. Existing user roles are not changed. Existing object expiration/size records are
 not rewritten; the new size/retention contract applies to new uploads.
 
-Changes to asset ownership/roles/accepted types/verification guarantees are still
-blocked by generic portable migration: prior approved files may need explicit
-re-verification and policy review. Do not reset the DB or edit internal hashes.
+Automatic planning blocks asset ownership/roles/accepted types/verification changes.
+A custom reviewed migration must address prior approved files, re-verification and
+policy changes; SQL alone does not perform object scanning. See
+[database migrations](database-migrations.md). Do not reset the DB or edit internal hashes.
 Old PostgreSQL OIDC-only schemas may need a separately reviewed auth-schema extension
 when adopting the new provider-neutral account tables; old generator snapshots are
 not silently migrated. The error preserves existing data and requests review.

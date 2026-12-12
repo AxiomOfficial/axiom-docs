@@ -1,0 +1,3314 @@
+
+
+# Source: 0.0.3-dev.5/application-language.md
+
+# How `app.ax` works
+
+AXIOM is a declarative application language. The compiler reads `app.ax`, follows
+explicit imports, checks types/permissions/bindings and creates a native runtime
+plan. The browser calls declared actions; it does not send SQL or trusted roles.
+
+## File format
+
+```axiom
+app MyApplication {
+  identity {enabled false;}
+  page "/" {
+    title "Home";
+    allow [anonymous];
+    html "<main><h1>Hello</h1></main>";
+  }
+}
+```
+
+Use `app Name { ... }` once at the entry point. Imported `.ax` files use
+`module Name { ... }`. Identifiers use ASCII letters/digits/underscores (start with
+an identifier character); strings use JSON double-quote escaping, `//` starts a
+line comment, and statements end with `;`. Block declarations use braces.
+Keywords/types are case-sensitive. Paths such as `/customers/{id}` are explicit
+routes; no folder naming convention creates them.
+
+The root owns `identity`, `tenancy`, `reactive` and `client`. Other declarations
+can live in root or imported modules. See the [complete feature](customer-feature.md)
+for code to paste, and [modules](modules.md) for an equivalent split.
+
+## Authentication, roles and tenancy
+
+```axiom
+identity {
+  enabled true;
+  roles [member,operator]; operators [operator];
+  session 86400;
+  registration public;
+}
+// Optional tenant capability: tenancy true;
+```
+
+Identity/tenancy are off unless enabled. Select `[auth] provider="native"` in TOML
+for native passwords; no provider flag is required in `.ax`. Registration supports
+`public`, `invitationOnly` (default), and `disabled`. Public signup selects the sole
+non-operator role; with several choices, set `registrationRole member;` explicitly.
+See [registration policies](uploads-and-registration.md) for complete behavior.
+Public registration cannot grant an operator role. `anonymous` is the
+unauthenticated principal; `authenticated` expands to all declared app roles.
+Operators control administration capability, not automatic universal row access.
+`emailVerification required;` is the secure default; optional permits login before
+confirmation and disabled omits signup verification. Gate selected features with
+`require actor.emailVerified;`; see the [native reference](native-authentication.md).
+Session lifetime defaults to 86400 seconds, with bounds 60–31536000; configuration
+can shorten it. Native passwords require 12–1024 bytes and email addresses are
+currently ASCII. See [services](services.md) for account/session operations.
+
+With `tenancy true;`, add `scope tenant;` inside entities whose records must be
+isolated by workspace. A user still needs an authoritative active membership and
+must select that tenant. Capability declarations do not create users/memberships.
+Tenant scope and ownership are separate controls; use the ones your model needs.
+
+## Entities and types
+
+```axiom
+entity Customer {
+  name:text(1,120);
+  email:email;
+  owner:ref User;
+  privateMemo:text? sensitive [operator];
+  read [member] owned owner;
+  create [member] owned owner;
+  update [member] owned owner;
+  delete [member] owned owner;
+  index [name];
+}
+```
+
+| Syntax | Meaning |
+|---|---|
+| `text` | Text of 0–100000 characters |
+| `text(min,max)` | Bounded character count |
+| `email` | Validated email value |
+| `integer` | Signed 64-bit integer |
+| `boolean` | `true` or `false` |
+| `timestamp` | Timestamp value, not arbitrary display text |
+| `uuid` | UUID value |
+| `ref Customer` | Checked relationship to a declared entity |
+| `ref User`, `ref Membership` | Built-in identity/membership refs when the relevant capability is enabled |
+| `enum("new","active","closed")` | One declared string value |
+| `?` after a type | Nullable, for example `text?` or `ref Customer?` |
+
+`id`, `version`, `created_at` are generated read-only record metadata. You cannot
+set them through business inputs. A scoped entity also has private tenant metadata.
+Model many-to-many relationships with a link entity and appropriate indexes.
+`index [field,...] unique;` declares uniqueness; scoped indexes include tenant.
+MySQL unique text indexes require a declared max length <=191 characters.
+
+Sensitive fields can only be projected or directly accepted for permitted roles.
+A page's `data ... [fields]` is an explicit projection, not every database column.
+The compiler rejects unsafe disclosure rather than merely hiding the field in CSS.
+The example field above needs additional operator policies before an operator can
+read/write that entity; `sensitive` grants no row permission by itself.
+
+## Default-deny permissions and constraints
+
+No policy means deny. Each entity may declare `read`, `create`, `update`, `delete`
+with roles and optional ownership/condition:
+
+```axiom
+read [anonymous,member] when row.published == true or row.owner == actor.user;
+create [member] owned owner;
+invariant nonnegative: row.quantity >= 0;
+```
+
+These are context snippets: fields must exist with matching types. Ownership uses
+a non-sensitive `ref User` or `ref Membership`. Local policy expressions can use
+row fields and authenticated actor values. Cross-row policy joins and sensitive
+policy expressions are unsupported. Page access, transition roles and entity
+policies all apply; allowing a transition cannot bypass an entity's policy.
+
+Expressions use literals, `null`, paths, parentheses, `== != < <= > >=`, `and`/`or`
+and checked integer `+ - * / %`. `now` is supported for ordinary transition
+assignments. Business expressions do not execute arbitrary Rust/JS or perform I/O.
+SQLite/MySQL reject arithmetic in SQL policies/filters rather than weakening it.
+
+## Business actions: transitions
+
+```axiom
+transition AddCustomer on Customer {
+  allow [member]; create;
+  set owner=actor.user;
+}
+transition EditCustomer on Customer {
+  allow [member]; update; inputs [name,email];
+}
+transition DeleteCustomer on Customer {allow [member];delete;}
+```
+
+A create accepts all fields not assigned by `set`. Assign ownership on the server;
+never ask the browser to choose its trusted owner/role/tenant. If you add a nullable
+field to a create contract, its input still needs to be supplied (possibly `null`)
+unless an assignment supplies it. Updates list explicit inputs and/or assignments.
+`require expression;` adds a precondition. Deletes have no business input fields.
+There is no automatically public CRUD API: mutations must be declared, authenticated
+and authorized. Updates/deletes carry an expected version; stale writes fail.
+Actions use idempotency keys so retrying the same request does not duplicate work.
+
+The transition example assumes the three fields in the complete customer tutorial;
+adding `privateMemo` changes the create input contract and permitted input roles.
+
+## Queries, pages and computed values
+
+```axiom
+derive CustomerCount on Customer {allow [member];count;}
+page "/customers" {
+  title "Customers";allow [member];limit 25;orderBy name ascending;
+  data customers Customer [name,email];
+  template "pages/customers.ax.html";
+  metric CustomerCount;
+}
+```
+
+`derive` supports count or `sum integerField;`, plus optional `where expression;`.
+Queries/aggregates respect row/tenant/field rules. Query strings `?q=` and `?page=`
+provide search/pagination. Default limit is 25 (1–1000 allowed), ordered by
+created_at descending. `where Customer expression;` filters that entity on a page.
+`record current Customer [name,email];` selects the authorized route UUID on a
+`/{id}` page; `route.id` can filter related data. Optional generated blocks include
+`list Customer [fields];`, `detail Customer [fields];`, `form AddCustomer;`,
+`metric CustomerCount;`. `chrome true;` opts into the administration shell.
+
+`html "...";` is trusted static HTML with no interpolation. Use external
+[HTML templates](pages-and-client.md) or typed views for data bindings.
+
+For direct single-object access, typed reusable queries, nested reference includes
+and fully authored pagination, use the [query reference](queries-and-relationships.md).
+Dynamic checked HTML also works directly as `html { ... }` in app.ax; see
+[inline development](inline-development.md).
+
+## Multi-entity workflows (PostgreSQL only)
+
+Workflows express several authorized operations in one transaction. They are
+explicitly rejected on SQLite/MySQL. For a Customer with a `name` field:
+
+```axiom
+workflow RenameCustomer {
+  allow [member];
+  input customer:ref Customer;
+  input version:integer;
+  input name:text(1,120);
+  returns ref Customer;
+  read current Customer input.customer version input.version;
+  change current {name input.name;}
+  return current.id;
+}
+```
+
+Steps include `read`, `create alias Entity {field expression; ...}`, `change`,
+`delete alias;`, `require`, immutable `let name=expression;` (use `local.name`),
+`when condition { ... }`, `invoke Workflow as result { ... }` and `emit Effect`.
+A final typed `return` is required. Reads check a positive expected version and
+lock authorized records. Recursion, ambient network/SQL, user-defined loops and
+unbounded execution are not supported. Calls cannot expand caller authority.
+
+[Effects/files](services.md), [UI bindings](pages-and-client.md) and
+[operational configuration](configuration.md) complete the application model.
+
+
+# Source: 0.0.3-dev.5/architecture.md
+
+# Application lifecycle and security model
+
+You author application requirements in `.ax`: entities, relationships, selected
+fields, role/ownership rules, constraints, transitions, workflows, page data,
+templates, assets and effects. Inline and imported declarations produce one
+application model. Folders do not create routes or automatically load `.ax` files.
+Operational configuration selects providers and capacity; it cannot grant roles,
+weaken ownership or silently remove a required file scan.
+
+## Check, build and serve
+
+`axiom check` loads explicit imports and external templates/assets, resolves names,
+checks types and permissions, and prepares provider plans. It does not provision
+services or connect to ordinary optional providers. `axiom build` generates an
+inspectable plan, SQL/schema fingerprints and a native executable. Configuration
+values and secrets are loaded for the selected environment at runtime; never put
+secrets into browser source, public resources or literal application code.
+
+The server handles HTTP routes, sessions, request bounds, CSRF, typed inputs,
+transactions and authorized data retrieval. The executable includes the UI and
+assets, so production does not require a JS framework or Node process. Stateful
+apps need writable private state and the selected database/services. Builds are
+OS/architecture-specific; use the documented target build environment.
+
+## A request through the application
+
+For a protected page the server resolves a current session/user and, if applicable,
+selected tenant/membership. Native required verification rejects unverified
+sessions. Page role/require conditions determine access, then every query applies
+entity/field/ownership/tenant permissions. A page allowing a role does not bypass
+its data policies. Selected values enter a checked template and are escaped.
+
+For a mutation the server checks current authority and CSRF/Origin, validates typed
+inputs, begins a transaction and rechecks authority/preconditions/version. Entity
+constraints and reference rules still apply. A successful transaction commits
+business changes, audit/invalidation metadata and declared effect jobs together.
+Failures roll back those changes. Idempotency keys guard retries with the same
+command fingerprint; they do not give external providers exactly-once behavior.
+
+## Database boundaries
+
+PostgreSQL adds FORCE RLS and transaction-local identity context independently of
+the ordinary query renderer. SQLite/MySQL use the private runtime plan executor,
+fresh identity and parameterized SQL with explicit tenant/row/field/reference
+checks. These portable providers do not provide a second PostgreSQL-style RLS
+boundary. Operators or trusted Rust code holding raw DB/file access are trusted;
+application pages and arbitrary browser fields never receive that access.
+Portable writers serialize through a guard; cache revision invalidation is global.
+Choose PostgreSQL when the documented portable workflow/query limits do not fit.
+
+## Effects and files
+
+Effects capture typed arguments/rendered mail content as durable intent inside the
+business transaction. A background worker claims work, applies bounded retries
+and reports captured, relay-accepted, permanent/transient or ambiguous outcomes.
+Relay acceptance is not delivery to a human inbox. HTTP integrations declare fixed
+endpoints and response/timeout/idempotency contracts; unknown outcomes need review.
+
+Managed files first enter private bounded staging with authenticated ownership and
+CSRF checks. Size/type and declared decoder/scanner policies control approval.
+Private object storage does not itself authorize a download. The file route
+rechecks authority/expiry, validates a checksum snapshot and serves bounded chunks.
+Do not treat a storage provider URL or an object id as a public capability token.
+
+## Browser execution and customization
+
+Ordinary HTML/CSS and optional ES modules belong to the application. The default
+page chrome is off; use authored templates for application branding and controls.
+Reactive forms/navigation fetch authorized SSR HTML and reconcile DOM state.
+The browser can hold UI state and call typed actions, but cannot grant itself a
+role, verified address, membership, trusted record or arbitrary database query.
+Custom JavaScript runs in the browser security boundary, not the server engine.
+
+Performance limits are explicit contracts and deployment capacity. Input byte
+limits, decoded image budgets, frame/concurrency limits, staging disk, cache size,
+worker intervals and deadlines serve different purposes. Compiler knowledge does
+not currently imply a universal optimizer, automatic N+1 elimination, server push,
+or minimal dependency scheduling. Consult current provider/query documentation
+rather than assuming an ORM operation exists.
+
+## Upgrades and operations
+
+Retain a prior executable/plan and database/private-key backup. Apply reviewed
+migrations with the schema owner, drain writers where required and deploy matching
+source/schema/executable. Never reset a populated DB or edit internal fingerprints
+to bypass an incompatibility. Migration support and manual-review boundaries are
+provider-specific. Operate HTTPS ingress, restricted secrets, persistent disk,
+backups/restore, supervision and monitoring independently of application UI.
+See [deployment and updates](build-and-deploy.md).
+
+
+# Source: 0.0.3-dev.5/build-and-deploy.md
+
+# Test, build, deploy and update
+
+## Check and test locally
+
+```sh
+axiom check
+axiom test
+axiom dev
+```
+
+`check` validates source/imports/templates/types/policies and configuration without
+service connections. `test` loads sorted JSON files from `tests/` through the real
+router with an isolated testing profile. SQLite uses private temporary storage;
+external DBs require explicit dedicated test URLs/creation opt-in. Development and
+production DB URLs are never test targets. No effect worker runs automatically.
+
+A test file is a JSON array. `path` and `status` are required. Optional fields:
+`method` (`GET`/`POST`), `contains`, `not_contains`, partial expected `json`, `actor`
+(`name`, declared `role`, optional `tenant` label), business `input`, `save_as`,
+versioned `record`, explicit UUID `key`. Mutation paths are `/actions/Name`.
+`{"$result":"customer.id"}` binds a saved response field; `{id}` in a GET path
+requires `record` naming a saved result. See the [complete tutorial](customer-feature.md).
+Fixtures create synthetic users/sessions; they do not exercise real auth/provider
+login, file chooser interactions, DOM updates or external delivery. Test those
+separately in a browser and with your chosen provider. Use test-only addresses/data.
+
+If developing inside the supplied Docker template, prefix commands with
+`docker compose exec app`. Keep that container running for exec. Ordinary native
+CLI work does not require Docker. The blank starter does not need external services.
+
+## Compile a native application
+
+```sh
+# A local smoke build using development provider selection:
+axiom build --profile development
+# Stop dev before using the same port:
+axiom run --local
+# Or choose a separate matching origin/listen address:
+axiom run --local --origin http://localhost:3010 --bind 127.0.0.1:3010
+```
+
+Build needs Rust/Cargo 1.91.1 and a C linker. Dependencies are locked; Cargo fetches
+missing dependencies unless you use `--offline`. The CLI embeds its SDK; no private
+framework repository is needed. `run` validates an existing build, never rebuilds,
+provisions or migrates it. It rejects stale source or a tampered binary/manifest.
+
+`axiom build --emit-only --output review` emits plans, graph, manifest, selected
+backend SQL (`0001.sql`), CSS and build inputs, but no valid native server.
+A normal build also produces `dist/server`. The plan, authored static resources,
+templates and optional client assets are embedded. Generated `dist/native/sdk`
+is build machinery; do not edit it or put credentials there.
+
+Build on the deployment OS/architecture. Native macOS output cannot run in a Linux
+container. Linux builds include a runtime Dockerfile; the template's development
+Dockerfile runs the CLI/dev environment and is not a production deployment recipe.
+The supplied packages are ARM64. No automatic cross-compilation/deployment service
+or x86-64 release is promised.
+
+## Prepare production configuration and infrastructure
+
+Production needs a compatible host, native executable/system libraries, HTTPS
+reverse proxy/ingress, process supervisor, appropriate writable private disk,
+secrets, backups and monitoring. Rust/Cargo/application source are build inputs;
+Node/Redis/Docker are not mandatory production runtimes. External providers are
+needed only when selected: a DB server for PostgreSQL/MySQL, OIDC provider for
+OIDC, S3 endpoint for S3, ClamAV for required malware policies, SMTP for mail/native
+auth. SQLite/native/structural-only files can use one writable local deployment.
+
+Set production overlays deliberately; do not share development DB/files/mail or
+run `--local` for an internet deployment. Merge with the scaffold's existing
+sections rather than declaring them twice. For a SQLite production example:
+
+```toml
+[profiles.production.app]
+url = "${AXIOM_ORIGIN}"
+[profiles.production.server]
+bind = "127.0.0.1:3000"
+[profiles.production.database]
+path = "/var/lib/my-app/database.sqlite"
+[profiles.production.storage]
+path = "/var/lib/my-app/files"
+[profiles.production.mail]
+driver = "smtp"
+host = "${SMTP_HOST}"
+from = "${SMTP_FROM}"
+tls = "starttls"
+port = 587
+[profiles.production.logging]
+driver = "stderr"
+```
+
+Provision that private directory and a dedicated service OS user. Supply real
+production environment values through the supervisor/secret store, never committed
+dotenv. Production does not load `.env`. Choose a private persistent location for
+the operational config/root; the auth mail key under `storage/auth/mail.key`
+relative to that root must survive deployment/restarts. If a DB already has a bound
+key, moving the config/root requires restoring the same key, not generating another.
+Back up the database/WAL/receipt, key and protected files consistently.
+
+External DB production instead selects the named production connection and
+separate restricted runtime URL. Keep owner credentials out of the server process.
+Use verified MySQL TLS and PostgreSQL restricted runtime grants. Never change a
+provider string and expect data conversion.
+
+## Explicit initialization and deployment
+
+From the application project with production configuration:
+
+```sh
+axiom build --profile production --emit-only --output review
+# Read review/0001.sql and review/manifest.json.
+# Use the selected database.schema_hash shown in that manifest:
+axiom migrate --profile production --approve REVIEWED_SCHEMA_HASH
+axiom build --profile production --output dist
+```
+
+Replace `REVIEWED_SCHEMA_HASH` with the reviewed value; do not paste the placeholder.
+For external DBs the owner must supply an empty dedicated DB and migration URL.
+For SQLite this approves a new private production file. No destructive adoption or
+provider conversion is implicit. Static apps require no migration.
+
+Deploy the same-platform server/config to the host, configure persistent private
+paths and production environment, and supervise the process. For example:
+
+```sh
+AXIOM_CONFIG=/var/lib/my-app/axiom.config.toml AXIOM_PROFILE=production /srv/my-app/server
+```
+
+Copy the reviewed operational config to that location with private permissions;
+it must select the same database/private paths migrated above. Inject HTTPS
+`AXIOM_ORIGIN`, SMTP values and active-provider secrets through the supervisor.
+Do not expose port 3000 to the internet without the intended ingress arrangement.
+Direct binaries default to production; `axiom run` can also launch a valid build.
+Check `/health`, then real login/action/file/mail flows through HTTPS. A health
+response alone does not certify all providers, backups or production readiness.
+
+## Change an existing application
+
+Keep the prior executable, plan/config and a database backup. Edit authored files,
+run check/tests/browser checks, then build a new output directory. UI/business-only
+changes normally retain schema; deploy/restart the new process with the same
+compatible data and private key. Do not edit generated plans, SQL receipts or hashes.
+
+For reviewed changes on PostgreSQL, SQLite or MySQL:
+
+```sh
+axiom schema-diff --from /path/to/previous/plan.json --driver sqlite --name add-label --output migrations/change.json
+# Review up/down SQL, snapshots, blocked reasons and approval value.
+axiom migrate --profile production --proposal migrations/change.json --approve PROPOSAL_APPROVAL
+axiom migrate --profile production --status
+```
+
+Choose the actual deployment driver. Nullable non-reference additions and supported
+policy/metadata changes are generated automatically; other changes require complete
+reviewed custom SQL via `schema-diff --up FILE --down FILE`. Rollbacks use `migrate
+--down` with the older target application source; dropping columns/custom scripts
+require `--allow-data-loss`. See [database migrations](database-migrations.md) for
+working commands, custom backfills, data-only seeds and failure recovery.
+MySQL DDL is not transactional: failures retain an incomplete fingerprint and block
+old/new application startup until operator recovery. There is no automatic
+cross-provider conversion, backup command or zero-downtime migration coordinator.
+
+Drain/stop the old process around migration and deploy matching schema/executable.
+Restart, smoke-test and retain migration history. Restoring an older executable is
+safe only with a compatible schema/data contract; reviewed database rollback must
+be applied explicitly. Pending outbox work and its private key must
+survive restarts; ambiguous external outcomes still need reconciliation.
+
+
+# Source: 0.0.3-dev.5/configuration.md
+
+# Configuration reference
+
+This is the complete schema-2 application configuration surface for 0.0.3-dev.5.
+Keys are TOML, case-sensitive; unknown keys fail. `.ax` declares capabilities and
+security contracts. TOML selects providers/settings and cannot grant permissions.
+New standard projects explicitly select SQLite/native plus internal services;
+missing old configuration retains compatibility defaults, not automatic conversion.
+
+## Profiles, resolution and private values
+
+Resolution: defaults → base TOML → `profiles.<profile>` overlay → local dotenv →
+process environment → supported CLI overrides. Environment overrides apply to the
+recognized runtime values below, not to arbitrary provider keys. Change
+`database.driver` or `mail.driver` through TOML/profile overlays, not an invented
+environment variable. `${UPPERCASE_NAME}` must occupy the entire string value;
+no interpolation inside URLs, shell expansion or command execution is supported.
+
+| Profile | Local files | Default commands |
+|---|---|---|
+| `development` | `.env`, then `.env.development` | `dev`, `run --local`, `doctor` |
+| `testing` | `.env.testing` only | `test`; synthetic fixtures, no automatic worker |
+| `production` | None | `build`, `run`, direct server, `migrate`, `identity` |
+
+`--profile` selects a profile only on commands that expose it (`COMMAND --help`).
+`dev` always uses development; JSON tests use testing; `run --local` uses development.
+`AXIOM_PROFILE` selects a direct server profile; `AXIOM_CONFIG` selects its config
+file. Otherwise the server searches for central config from its working directory.
+CLI project commands load the application's own `axiom.config.toml`.
+
+Do not commit `.env*` values except safe `.env.example`. Keep secret values out of
+`.ax`, HTML, client assets and public files. Unused credentials are not resolved;
+`check`/`build` validate config without requiring service credentials/connections.
+
+## A small local configuration
+
+```toml
+version = 2
+[app]
+url = "http://localhost:3000"
+[server]
+bind = "127.0.0.1:3000"
+[database]
+driver = "sqlite"
+path = "storage/database.sqlite"
+[auth]
+provider = "native"
+[storage]
+driver = "local"
+path = "storage/files"
+[mail]
+driver = "log"
+path = "storage/mail"
+```
+
+Identity is still optional and must be enabled in `.ax`. Native auth requires enabled identity; the provider is selected only here. SQLite is initialized when state is first
+needed in development/testing, not for a static page. Production creation requires
+approved migration; production native auth/mail requires actual SMTP delivery.
+
+## All supported keys
+
+Defaults below describe schema-2 resolution/new scaffold where stated. An em dash
+means optional/no fixed value. Relative private paths resolve against the project
+root. Sizes are bytes; retention/lifetime/shutdown fields are seconds; polling and
+HTTP timeouts are milliseconds. Do not add illustrative `[session]` fields: session
+storage is already the application DB and no separate section exists.
+
+### Root, application, server and build
+
+| Key | Type / default | Allowed meaning |
+|---|---|---|
+| `version` | integer; new scaffold `2` | `2` for this workflow; `1` is legacy compatibility |
+| `app.url` | string; dev fallback `http://localhost:3000` | Exact public origin, no path/query/credentials; production HTTPS |
+| `server.bind` | string; `127.0.0.1:3000` development | IP:port; production scaffold `0.0.0.0:3000` |
+| `build.output` | string; `dist` | Nonempty build-output directory; CLI `--output` overrides |
+
+### Database and named connections
+
+| Key | Type / default | Allowed meaning |
+|---|---|---|
+| `database.driver` | string; scaffold `sqlite` (legacy fallback `postgresql`) | `sqlite`, `postgresql`, `mysql` with documented capability limits |
+| `database.path` | string; SQLite fallback `storage/database.sqlite` | Private local SQLite file, separate from public/project root |
+| `database.connection` | string; `local` | Name of external connection to select |
+| `database.connections.NAME.url` | string; — | Complete runtime URL or `${DATABASE_URL}` |
+| `database.connections.NAME.migration_url` | string; — | Complete separate owner URL or `${MIGRATION_DATABASE_URL}` |
+| `database.connections.NAME.managed` | boolean; `false` | Legacy schema-1 service management; leave false in schema 2 |
+
+Example selecting an external PostgreSQL database (merge into existing TOML;
+do not declare the same section twice):
+
+```toml
+[database]
+driver = "postgresql"
+connection = "development"
+[database.connections.development]
+managed = false
+url = "${DATABASE_URL}"
+migration_url = "${MIGRATION_DATABASE_URL}"
+```
+
+Private `.env.development` values would be complete URLs such as
+`DATABASE_URL=postgres://runtime_login:CHANGE_ME@localhost:5432/my_app` and a
+separate owner URL. Use an appropriately provisioned runtime role, not the owner.
+For MySQL choose `mysql` and a `mysql://...` URL. Production MySQL requires
+`ssl-mode=verify_identity` plus trusted CA settings supported by the SQL driver.
+Changing provider never migrates data. External DBs are supplied by the developer.
+
+### Authentication
+
+| Key | Type / default | Allowed meaning |
+|---|---|---|
+| `auth.provider` | string; scaffold `native`, legacy fallback `oidc` | `native` with enabled identity, or PostgreSQL `oidc` |
+| `auth.managed` | boolean; `false` | Legacy management; leave false in schema 2 |
+| `auth.issuer` | string; — | Exact OIDC issuer URL when OIDC is selected |
+| `auth.client_id` | string; — | Registered OIDC client ID |
+| `auth.client_secret` | string; — | Optional OIDC confidential-client secret/reference |
+| `auth.dns_override` | string; — | Development-only OIDC connectivity override; never production |
+| `auth.session_max_seconds` | integer; — | 60–31536000; only shortens `.ax` session lifetime |
+| `auth.reset_page` | string; `/reset` fallback | Native reset-link page, local absolute path |
+| `auth.verification_page` | string; `/verify` fallback | Native email-verification page, local absolute path |
+| `auth.email_change_page` | string; `/confirm-email` fallback | Native email-confirmation page; use a local absolute path |
+
+Do not use query/fragment/external URLs for token page configuration. Generic
+protected-route links and default native login destinations use `/login`; preserve
+that route/alias when authoring other login URLs. Public registration/roles belong
+in `.ax`: `registration public;`, `invitationOnly;` or `disabled;` (each prefixed by `registration`).
+Do not add an `auth.enabled` or registration TOML setting. OIDC remains external
+credential entry and PostgreSQL-only. Native needs no OIDC configuration.
+
+### Storage and verification
+
+| Key | Type / default | Allowed meaning |
+|---|---|---|
+| `storage.driver` | string; schema 2 `local` | `local` or `s3` when assets are declared |
+| `storage.path` | string; scaffold `storage/files` | Private local file directory |
+| `storage.endpoint` | string; — | S3-compatible endpoint; production HTTPS |
+| `storage.region` | string; `us-east-1` fallback | S3 region |
+| `storage.bucket` | string; — | Private S3 bucket |
+| `storage.access_key` | string; — | S3 credential/reference |
+| `storage.secret_key` | string; — | S3 secret/reference |
+| `scanner.driver` | string; `clamav` | Required ClamAV provider for any malware-required asset |
+| `scanner.address` | string; — | Reachable ClamAV host:port |
+| `scanner.managed` | boolean; `false` | Legacy management; leave false in schema 2 |
+
+No scanner connection is needed when all assets explicitly use `basic` or
+`structural` validation. There is no `scanner.disabled`/`verification=false` bypass.
+Verification requirements are `.ax` asset contracts; structural image support is
+PNG/JPEG/WebP/GIF. Unsupported structural requirements fail explicitly.
+Local production storage is supported in schema 2, with private OS ownership.
+
+### Upload and decoding resource limits
+
+Provider-neutral application acceptance/verification is described in
+[uploads and registration](uploads-and-registration.md). These are operational
+caps and cannot loosen an application's declared maxSize or verification policy.
+
+| Key | Type / default | Allowed meaning |
+|---|---|---|
+| `uploads.max_file_bytes` | integer; `2147483648` | Effective per-file transfer cap; positive, within signed-64-bit DB/platform limits |
+| `uploads.max_spool_bytes` | integer; `4294967296` | Shared per-process private staging bytes; >= max_file_bytes |
+| `uploads.max_concurrent_transfers` | integer; `4` | 1–64 uploads/downloads |
+| `uploads.max_concurrent_verifications` | integer; `2` | 1–64 blocking validators |
+| `uploads.upload_timeout_seconds` | integer; `300` | 1–86400; network transfer and S3/snapshot deadlines |
+| `uploads.verification_timeout_seconds` | integer; `120` | 1–86400; decoder/text validation and scanner deadlines |
+| `uploads.max_image_width` | integer; `16384` | Positive decoded width bound |
+| `uploads.max_image_height` | integer; `16384` | Positive decoded height bound |
+| `uploads.max_decoded_bytes` | integer; `134217728` | Positive image output/cumulative frame budget (minimum 4), within platform allocation limits |
+| `uploads.max_image_frames` | integer; `100` | 1–10000 animation frames |
+| `uploads.temp_path` | string; `storage/uploads` | Private transfer staging directory, never public |
+
+There is no fixed 8 MiB structural input ceiling. Library internal allocations
+are best-effort bounded; decoded bytes are not a total process-memory guarantee.
+See the focused guide for cancellation, filesystem, provider and guest limits.
+
+### Mail
+
+| Key | Type / default | Allowed meaning |
+|---|---|---|
+| `mail.driver` | string; schema 2 `log` | `log` local capture or `smtp`; production mail requires SMTP |
+| `mail.path` | string; `storage/mail` fallback | Private log-provider capture directory |
+| `mail.from` | string; log fallback `AXIOM <noreply@localhost.invalid>` | Sender; real SMTP needs explicit valid sender |
+| `mail.max_messages` | integer; `500` | 1–10000 retained local messages |
+| `mail.max_bytes` | integer; `16777216` | 65536–1073741824 retained local bytes |
+| `mail.retention_seconds` | integer; `604800` | 60–31536000; expired captures reclaimed on capture |
+| `mail.host` | string; — | SMTP hostname |
+| `mail.max_message_bytes` | integer; 1048576 | 1024–4194304 combined text/HTML bytes; provider and mailbox capacity may be lower |
+| `mail.port` | integer; mode-dependent | Default 1025 for local plaintext, 465 implicit TLS, 587 STARTTLS |
+| `mail.tls` | string; `auto` | `auto`, `implicit`, `starttls`, local-only `none` |
+| `mail.username` | string; — | Optional SMTP username |
+| `mail.password` | string; — | Required if SMTP username is configured |
+| `mail.managed` | boolean; `false` | Legacy management; leave false in schema 2 |
+
+`auto` selects plaintext locally and implicit TLS in production; set `starttls`
+explicitly for port 587. Local capture never delivers messages externally and is
+rejected as an active production mail provider. A full unexpired mailbox leaves
+work pending; it does not silently discard new recovery mail.
+
+### Cache, queue and diagnostics
+
+| Key | Type / default | Allowed meaning |
+|---|---|---|
+| `cache.driver` | string; `memory` | Only implemented cache provider |
+| `cache.max_entries` | integer; `512` | 0–16384; zero disables |
+| `cache.lifetime_seconds` | integer; `60` | 0–3600; zero disables |
+| `queue.driver` | string; `database` | Same application DB durable outbox |
+| `queue.worker` | string; `internal` | Only implemented worker mode |
+| `queue.poll_interval_ms` | integer; `2000` | 500–30000 |
+| `queue.shutdown_timeout_seconds` | integer; `30` | 1–120; bounded current-effect drain |
+| `logging.driver` | string; scaffold `local`, production overlay `stderr` | `local`, `stderr`, `none` |
+| `logging.path` | string; `storage/logs` fallback | Private local diagnostics directory |
+| `logging.max_bytes` | integer; `1048576` | 4096–16777216 per local log |
+| `logging.retained_files` | integer; `3` | 1–10 retained local files |
+
+There is no implemented Redis, external session server or external queue driver.
+Stopping a worker does not drain all pending jobs. Uncertain external outcomes need
+reconciliation. Diagnostics are redacted events, not full performance telemetry.
+
+### Integration policy and test isolation
+
+| Key | Type / default | Allowed meaning |
+|---|---|---|
+| `integrations.secrets.NAME` | string; — | Map a declared uppercase bearer name to a private `${ENV_NAME}` value |
+| `integrations.allow_development_delivery` | boolean; `false` | Opt into actual external effects during development |
+| `integrations.allow_http_delivery` | boolean; schema 2 `false` | Explicit HTTP-effect gate; local capture is independent |
+| `testing.database_url` | string; — | Explicit dedicated external test runtime URL/reference |
+| `testing.migration_url` | string; — | Explicit test owner URL/reference, separate from live service |
+| `testing.allow_create_database` | boolean; `false` | Required opt-in for unique external test DB creation/removal |
+| `testing.origin` | string; `http://localhost:3000` | Loopback HTTP origin with no path/query/credentials |
+| `testing.managed_services` | boolean; `false` | Legacy schema 1 only; true rejected in schema 2 |
+
+SQLite tests use temporary private databases with no external test URLs. External
+PostgreSQL/MySQL tests ignore live DATABASE_URL/MIGRATION_DATABASE_URL and use only
+the explicit testing service. The owner needs create/drop rights for isolated DBs;
+MySQL also creates/removes a restricted fixture user. The supplied base DB is not
+migrated or wiped. Test workers do not deliver effects automatically.
+
+### Profile overlays and legacy-only controls
+
+Any supported section can be overridden under `profiles.development`,
+`profiles.testing`, `profiles.production`, using the same keys. Unknown profile names
+fail. Example (merge with existing production sections rather than duplicate them):
+
+```toml
+[profiles.production.app]
+url = "${AXIOM_ORIGIN}"
+[profiles.production.server]
+bind = "0.0.0.0:3000"
+[profiles.production.mail]
+driver = "smtp"
+host = "${SMTP_HOST}"
+from = "${SMTP_FROM}"
+tls = "starttls"
+port = 587
+[profiles.production.logging]
+driver = "stderr"
+```
+
+Legacy schema-1 accepts `development.auto_setup`, `development.auto_start_services`,
+`development.auto_initialise_database`, `development.auto_safe_migrations` (booleans, false by default),
+and `development.service_port_base` (optional integer port). Schema 2 rejects
+managed auto-setup/start/initialization flags and `testing.managed_services=true`;
+`auto_safe_migrations` is not a schema-2 startup migration mechanism. Leave these
+legacy controls unset/false in new apps. They are not a way to provision cloud
+providers or bypass explicit migration approval.
+
+## Recognized runtime environment names
+
+Use complete private values; config can also reference your own uppercase secret
+names without making them a new config key.
+
+| Environment | Purpose |
+|---|---|
+| `AXIOM_ORIGIN`, `AXIOM_BIND` | Public origin/listen address; supported command overrides win |
+| `DATABASE_URL`, `MIGRATION_DATABASE_URL` | Selected runtime/owner connection; ignored as live targets by test isolation |
+| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | Active OIDC provider values |
+| `AXIOM_OIDC_DNS` | Development-only OIDC connectivity override |
+| `AXIOM_STORAGE_DIR` | Private local storage directory |
+| `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` | Active S3 provider values |
+| `CLAMAV_ADDRESS` | Required malware scanner address |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_USERNAME`, `SMTP_PASSWORD` | Active SMTP values |
+| `AXIOM_MAIL_DIR` | Private capture directory override |
+| `AXIOM_CONFIG`, `AXIOM_PROFILE` | Direct-server central config/profile selection |
+| `AXIOM_DEVELOPMENT=1` | Legacy direct-server development switch; never production |
+
+Provider/limit settings without a documented environment override stay in TOML.
+See `axiom COMMAND --help` for CLI options and [services](services.md) for which
+credentials are actually required by each active capability.
+
+
+# Source: 0.0.3-dev.5/customer-feature.md
+
+# Build a customer feature from scratch
+
+This tutorial uses SQLite/native auth, ordinary editable auth pages and reactive
+HTML. It needs no database server, OIDC, SMTP, ClamAV, Node or framework checkout.
+It implements owner-private customers with create/read/update/delete and search.
+
+## 1. Start a new auth app
+
+```sh
+axiom create customer-demo --auth
+cd customer-demo
+```
+
+Use a new destination; `create --auth` cannot merge into an existing GitHub clone.
+For an existing clone, make a temporary auth scaffold with the same matching CLI,
+review/copy its ordinary auth pages/layout and declarations into your application,
+then add the feature below. Do not overwrite existing business code/data/config.
+Keep the scaffold's SQLite/native config, `design.css` and editable auth page files.
+
+## 2. Replace `app.ax`
+
+The following is the complete root file, including bindings for all generated
+auth pages. Registration remains invitation-only. Ownership is assigned by the
+server, not accepted as a browser input.
+
+<!-- file: app.ax -->
+```axiom
+app CustomerDemo {
+  reactive true;
+  identity {enabled true;roles [member,operator];operators [operator];registration invitationOnly;}
+  entity Customer {
+    name:text(1,120);
+    email:email;
+    owner:ref User;
+    read [member] owned owner;
+    create [member] owned owner;
+    update [member] owned owner;
+    delete [member] owned owner;
+    index [name];
+  }
+  transition AddCustomer on Customer {
+    allow [member];create;set owner=actor.user;
+  }
+  transition EditCustomer on Customer {
+    allow [member];update;inputs [name,email];
+  }
+  transition DeleteCustomer on Customer {allow [member];delete;}
+  derive CustomerCount on Customer {allow [member];count;}
+  component CustomerLayout {prop title:text;template "components/customer-layout.ax.html";}
+  page "/customers" {
+    title "Customers";allow [member];
+    data customers Customer [name,email];
+    template "pages/customers.ax.html";metric CustomerCount;
+  }
+  page "/customers/{id}" {
+    title "Customer";allow [member];
+    record customers Customer [name,email];
+    template "pages/customer.ax.html";
+  }
+  component AuthLayout {prop title:text;template "components/auth-layout.ax.html";}
+  page "/" {title "Your application";allow [anonymous,member,operator];template "pages/home.ax.html";}
+  page "/login" {title "Sign in";allow [anonymous];guestRedirect "/account";template "pages/login.ax.html";}
+  page "/register" {title "Register";allow [anonymous];guestRedirect "/account";template "pages/register.ax.html";}
+  page "/forgot" {title "Recover access";allow [anonymous,member,operator];template "pages/forgot.ax.html";}
+  page "/reset" {title "Reset password";allow [anonymous,member,operator];template "pages/reset.ax.html";}
+  page "/verify" {title "Verify email";allow [anonymous,member,operator];template "pages/verify.ax.html";}
+  page "/confirm-email" {title "Confirm email change";allow [anonymous,member,operator];template "pages/confirm-email.ax.html";}
+  page "/check-email" {title "Check your email";allow [anonymous,member,operator];template "pages/check-email.ax.html";}
+  page "/account" {title "Your account";allow [member,operator];template "pages/account.ax.html";}
+}
+```
+
+## 3. Add the layout and customer pages
+
+<!-- file: components/customer-layout.ax.html -->
+```html
+<main class="customers">
+  <nav><a href="/">Home</a><a href="/customers">Customers</a><a href="/account">Account</a></nav>
+  <h1>{{props.title}}</h1><ax-slot></ax-slot>
+</main>
+```
+
+<!-- file: pages/customers.ax.html -->
+```html
+<ax-use component="CustomerLayout" title="Customers">
+  <label>Search<input type="search" name="q" data-ax-search value="{{query.q}}"></label>
+  <section>
+    <article ax-each="customer in customers">
+      <a href="/customers/{{customer.id}}">{{customer.name}}</a>
+      <p>{{customer.email}}</p>
+    </article>
+  </section>
+  <h2>Add customer</h2>
+  <form ax-action="AddCustomer">
+    <label>Name<input name="name" required maxlength="120"></label>
+    <label>Email<input name="email" type="email" required></label>
+    <button>Add customer</button><p data-ax-error role="alert"></p>
+    <span data-ax-pending hidden>Saving…</span>
+  </form>
+</ax-use>
+```
+
+<!-- file: pages/customer.ax.html -->
+```html
+<ax-use component="CustomerLayout" title="Customer">
+  <section ax-each="customer in customers">
+    <h2>{{customer.name}}</h2>
+    <form ax-action="EditCustomer" ax-record="customer">
+      <label>Name<input name="name" value="{{customer.name}}" required maxlength="120"></label>
+      <label>Email<input name="email" type="email" value="{{customer.email}}" required></label>
+      <button>Save customer</button><p data-ax-error role="alert"></p>
+    </form>
+    <form ax-action="DeleteCustomer" ax-record="customer" data-ax-redirect="/customers">
+      <button>Delete customer</button><p data-ax-error role="alert"></p>
+    </form>
+  </section>
+</ax-use>
+```
+
+Style these classes/tags in your root `design.css`. No CSS framework is required.
+`/style.css` is already included. AXIOM adds CSRF, IDs, versions and idempotency;
+the form supplies only the action's business inputs. The detail record projection
+restricts edits/links to the authorized route record. `reactive true` makes actions,
+search and navigation asynchronous; server policies remain authoritative.
+
+## 4. Add application tests
+
+Keep or replace the starter home tests. Add this file:
+
+<!-- file: tests/customers.json -->
+```json
+[
+  {"path":"/customers","status":200,"contains":"Sign in"},
+  {"path":"/actions/AddCustomer","method":"POST","actor":{"name":"alice","role":"member"},"input":{"name":"Acme","email":"acme@example.test"},"status":200,"save_as":"customer"},
+  {"path":"/customers","actor":{"name":"alice","role":"member"},"status":200,"contains":"Acme"},
+  {"path":"/customers","actor":{"name":"bob","role":"member"},"status":200,"not_contains":"Acme"},
+  {"path":"/customers/{id}","record":"customer","actor":{"name":"alice","role":"member"},"status":200,"contains":"Acme"},
+  {"path":"/actions/EditCustomer","method":"POST","record":"customer","actor":{"name":"alice","role":"member"},"input":{"name":"Acme Updated","email":"acme@example.test"},"status":200,"save_as":"updated"},
+  {"path":"/actions/DeleteCustomer","method":"POST","record":"updated","actor":{"name":"alice","role":"member"},"status":200},
+  {"path":"/customers","actor":{"name":"alice","role":"member"},"status":200,"not_contains":"Acme Updated"}
+]
+```
+
+```sh
+axiom check
+axiom test
+```
+
+Tests use isolated temporary SQLite state and synthetic actor sessions. They do
+not create a real Alice/Bob login in your development database. The starter's two
+home assertions plus these eight should pass. Browser auth/UI requires the next step.
+
+## 5. Start the app and create an invited account
+
+```sh
+axiom dev
+# Stop once with Ctrl-C after SQLite initializes, then:
+axiom identity invite --profile development --email you@example.test --role member
+axiom dev
+```
+
+Open http://localhost:3000/forgot, enter that email and submit. In another terminal:
+
+```sh
+axiom mail list
+axiom mail show --id MESSAGE_UUID
+```
+
+Replace MESSAGE_UUID with the listed recovery message ID, open its private reset
+link and choose a password (12–1024 bytes). Sign in at `/login`, then open
+http://localhost:3000/customers. This invitation workflow proves mailbox ownership
+and sets the first password without a privileged password endpoint.
+
+To deliberately permit public signup instead, change `registration invitationOnly;` to
+`registration public;` inside identity and use `/register`; confirm its private mail link before login.
+Never grant an operator role through public registration. Edit the generated
+registration text to reflect your chosen policy. Local capture never sends email.
+
+Add a customer, search, open/edit it, then delete it. Another account cannot read
+it because the row policy checks its owner. Refresh/restart to confirm persistence.
+The account pages implement password/email changes and session controls separately
+from your Customer data model.
+
+## 6. Grow the app
+
+To split this exact feature into `state/customers.ax`, follow [modules](modules.md);
+capabilities/configuration remain central and names/behavior can stay unchanged.
+Add Note relationships, declared effects/files and optional browser libraries
+using [language](application-language.md), [services](services.md) and
+[pages/client](pages-and-client.md). Those are explicit extensions, not automatic
+features added to this tutorial by the framework.
+
+When ready, follow [build/deploy/update](build-and-deploy.md). Do not deploy this
+local HTTP/log-mail profile to the internet as production.
+
+
+# Source: 0.0.3-dev.5/database-migrations.md
+
+# Database migrations, rollback and seeds
+
+This guide describes the reviewed migration format in 0.0.3-dev.5. PostgreSQL,
+SQLite and MySQL use the same commands and review format, with provider-specific
+SQL. Run `axiom migrate --help` for options. Nothing runs merely because a file
+appears in `migrations/`.
+
+## What is implemented
+
+| Capability | Current behavior |
+|---|---|
+| First database | Explicit approved initialization; SQLite development can initialize a new owned file |
+| Nullable non-reference columns | Generate forward `ADD COLUMN` and reverse `DROP COLUMN` SQL |
+| Registration defaults and compatible metadata changes | Reviewed policy/fingerprint updates; existing accounts retain roles |
+| Renames, required fields, backfills, indexes, references, entity/policy changes | Supply complete custom SQL; these are blocked by automatic planning |
+| Rollback | Apply the retained proposal's `down` direction against the older compiled application |
+| History | `migrate --status` reports fingerprint and up to 1000 recorded migration events |
+| Seed/data-only scripts | Custom reviewed migrations; history prevents rerunning the same applied direction |
+| Backups/restores | Operator responsibility using database/file backup tools; no AXIOM backup/restore command |
+| Provider conversion or framework schema-generator upgrades | No automatic conversion or upgrade planner |
+| Apply a directory of migrations | No automatic ordering, discovery or batch runner |
+| Online schema updates | No zero-downtime migration protocol; stop/drain application processes and workers |
+
+Initial setup and legacy PostgreSQL proposal files do not create history entries.
+The current `schema-diff` format records successful up/down applications. Older
+SQLite/MySQL conservative update commands also use the new executor and record
+forward history, but do not generate rollback SQL. Keep your review files in
+version control; the database history does not replace those files or a backup.
+
+## Prepare a nullable field addition
+
+Start with an existing migrated application. Save its old executable, source,
+configuration and emitted `plan.json` **before editing the model**. Keep the old
+build outside the next build's output directory. For example:
+
+```sh
+axiom build --emit-only --profile development --output /tmp/my-app-before
+mkdir -p migrations
+cp /tmp/my-app-before/plan.json migrations/before-plan.json
+```
+
+Suppose the existing declaration is:
+
+```axiom
+entity Customer {
+    name: text(1,120);
+    read [member];
+    create [member];
+}
+```
+
+Add a nullable field to your declaration in `app.ax` (or an imported `.ax` file):
+
+```axiom
+entity Customer {
+    name: text(1,120);
+    label: text(1,80)?;
+    read [member];
+    create [member];
+}
+```
+
+Keep all other declarations. Check/test your changed application, then generate
+a proposal. Specify the production provider explicitly when development uses a
+different provider:
+
+```sh
+axiom check
+axiom schema-diff --from migrations/before-plan.json \
+  --driver sqlite --name add-customer-label --output migrations/add-label.json
+```
+
+Choose `postgresql`, `sqlite` or `mysql`. The default is the development-config
+provider. This command does not connect to a database. It writes snapshots,
+starting/target fingerprints, `up`, `down`, change descriptions, blocked reasons,
+data-loss notices and an `approval` hash. Review the entire file. A blocked file
+is saved for inspection but the command exits unsuccessfully and cannot be applied.
+Snapshots must use the current compiler's schema generator; generator differences
+require a separately reviewed framework upgrade, not this automatic planner.
+
+Record the `approval` value printed by the command. Stop the application's server
+and background workers, take/verify a backup, then apply with the same provider
+selected in the production configuration:
+
+```sh
+axiom migrate --profile production --proposal migrations/add-label.json \
+  --approve APPROVAL_FROM_PROPOSAL
+axiom migrate --profile production --status
+```
+
+`APPROVAL_FROM_PROPOSAL` is a placeholder for the exact hash. Use `--profile
+development` to rehearse against your development database. PostgreSQL/MySQL need
+the explicit migration-owner connection; runtime credentials must remain
+restricted. SQLite uses its private owned file and receipt. `--status` uses the
+same operator authority and reports JSON; it does not apply SQL.
+
+Build and deploy the matching executable, start it, and smoke-test authenticated
+reads/writes. Old executables refuse incompatible schema fingerprints. This is a
+compatibility gate, not an online migration coordinator: stop every process that
+can write data or execute background work before running migrations.
+
+## Roll back a reviewed change
+
+Stop the server/workers. Check out the previous application source into a separate
+checkout, with the same provider configuration and private database authority.
+Retain the original migration JSON. Compile **the old target application**, then
+apply that file with `--down`:
+
+```sh
+# Run from the old application's checkout, pointing at the same database.
+axiom check
+axiom migrate --profile production --proposal /absolute/path/migrations/add-label.json \
+  --approve ORIGINAL_APPROVAL --down --allow-data-loss
+```
+
+Dropping `label` removes every value written into that field. That is why this
+rollback requires `--allow-data-loss`. Rollback preserves other rows; it does not
+restore lost field values or undo external effects. Restart the older executable
+only after the rollback succeeds. A migration with no supplied custom `down`
+script cannot be rolled back through this command.
+
+Approval covers both directions and their snapshots. Modifying a proposal after
+review invalidates its hash. Regenerate/review it rather than editing a hash or
+changing `_axiom_schema` manually.
+
+## Custom schema changes and backfills
+
+Automatic planning deliberately does not infer renames, required-field backfills,
+references, tables, policies or index changes. For those changes, write reviewed
+SQL for the chosen provider and pass the files to the planner. SQL files must be
+UTF-8, at most 4 MiB each, without NUL bytes. The CLI accepts proposals up to 16 MiB.
+
+For example, after adding `label: text(1,80);` as a **required** field, SQLite can
+populate existing rows through `migrations/label-up.sql`:
+
+```sql
+ALTER TABLE "Customer" ADD COLUMN "label" TEXT NOT NULL DEFAULT 'Uncategorised'
+    CHECK(length("label") BETWEEN 1 AND 80);
+```
+
+The temporary schema default remains in SQLite; AXIOM's actions still require
+that field for newly created customers. If you need to remove the physical
+default, supply an explicit table rebuild that preserves every index, constraint
+and AXIOM trigger. Compare the old/new emitted backend SQL to identify these.
+`migrations/label-down.sql`:
+
+```sql
+ALTER TABLE "Customer" DROP COLUMN "label";
+```
+
+Generate and review the complete proposal:
+
+```sh
+axiom schema-diff --from migrations/before-plan.json --driver sqlite \
+  --name required-label --up migrations/label-up.sql --down migrations/label-down.sql \
+  --output migrations/required-label.json
+axiom migrate --profile production --proposal migrations/required-label.json \
+  --approve APPROVAL_FROM_PROPOSAL --allow-data-loss
+```
+
+All custom SQL directions require `--allow-data-loss`, conservatively, because
+AXIOM cannot infer their full effects. Custom SQL is trusted, privileged operator
+code. The planner hashes the scripts and validates the target application; it
+**does not prove** that your SQL implements the target physical schema. You own
+all data transforms, constraints, grants, RLS policies, indexes, invalidation
+triggers and relationships needed by the new model. The executor updates its
+fingerprint and, on SQLite/MySQL, stored plan/security metadata after the SQL.
+Do not modify internal metadata directly in your scripts.
+
+Do not put `BEGIN`, `COMMIT`, `ROLLBACK`, session commands or database selection
+in scripts; the executor controls them. Nested/executable comments are rejected
+because providers interpret them differently. PostgreSQL function bodies can
+use dollar quoting; the database still enforces transaction restrictions.
+Rehearse against a restored copy and test real application permissions and
+operations before applying the reviewed file to production.
+
+## Repeatable seed/data-only migrations
+
+Use the same workflow without changing the application schema. For example,
+create `migrations/normalise-up.sql`:
+
+```sql
+-- normalise-up.sql (SQLite example)
+UPDATE "Customer" SET "name" = trim("name");
+```
+
+Whitespace removed by this script cannot be recovered from the database. Supply
+a genuine inverse only when one exists; an empty down file is not a rollback.
+Generate a one-way reviewed migration instead:
+
+```sh
+axiom schema-diff --from migrations/before-plan.json --driver sqlite \
+  --name normalise-customer-names --up migrations/normalise-up.sql \
+  --output migrations/normalise.json
+axiom migrate --profile production --proposal migrations/normalise.json \
+  --approve APPROVAL_FROM_PROPOSAL --allow-data-loss
+```
+
+When source and target fingerprints are equal, the same proposal's already
+applied direction is skipped using history. After a real `down`, `up` can run
+again. This is local migration idempotency; it does not make external API calls
+or email delivery exactly once. Seeds must also preserve tenancy, references,
+validation rules and authorization. PostgreSQL FORCE RLS still applies unless
+the migration account has appropriate operator authority.
+
+## Failures, backups and recovery
+
+PostgreSQL executes reviewed SQL, its fingerprint update and history entry in
+one transaction. SQLite does the same under an immediate writer transaction
+and checks foreign keys before commit. Failed SQL rolls back schema/data/history;
+failed attempts are not persisted in these two providers. An empty history table
+may still be initialized before a later SQL failure. SQLite's private
+ownership receipt is updated after commit; a receipt write failure is reported
+as **committed**, so do not blindly rerun or assume the database rolled back.
+
+MySQL DDL can commit implicitly. Before executing SQL, AXIOM commits an
+`incomplete:UUID` fingerprint and `running` history event under its migration lock.
+Success stores the target fingerprint and `applied` history; failure retains an
+incomplete fingerprint and marks `failed` when possible. A crash can leave
+`running`. Both old/new executables reject the incomplete fingerprint. Later
+migrations are blocked pending operator recovery. Earlier DDL/data may already
+have committed; MySQL rollback cannot undo it. Capture the error/status, inspect
+the physical schema and restore the verified backup or perform a separately
+reviewed operator recovery. There is no force/retry/reset-fingerprint command.
+
+Take a consistent backup of the database plus private authentication/mail key,
+local objects or external object store, operational configuration and matching
+source/executable. A DB-only restore can leave missing files or unreadable
+queued authentication mail. Use your PostgreSQL/MySQL backup tools, or SQLite's
+online backup/VACUUM INTO facility with a protected destination. Copying only an
+open SQLite main file can lose WAL changes; never treat that as a full backup.
+Test restoring into a separate environment before relying on the backup.
+
+Cross-provider conversion and automatic framework-internal schema upgrades
+remain unimplemented. Do not change a provider string, wipe production data or
+forge metadata to bypass an incompatible schema.
+
+
+# Source: 0.0.3-dev.5/error-pages.md
+
+# Authored error pages
+
+Application authors can design HTTP error screens using the same checked HTML,
+CSS, components, slots and optional component JavaScript as ordinary pages. No
+framework-branded error component is mandatory.
+
+```axiom
+app BrandedErrors {
+  css {main {max-width:42rem;margin:4rem auto;font-family:system-ui;}}
+  page "/" {title "Home";allow [anonymous];html {<main><h1>Home</h1></main>}}
+  error 404 {
+    title "Page not found";
+    html {
+      <main>
+        <h1>We could not find that page</h1>
+        <p>{{error.message}} ({{error.status}})</p>
+        <p>Requested path: {{error.path}}</p>
+        <a href="/">Return home</a>
+      </main>
+    }
+  }
+  error 403 {
+    title "Access unavailable";
+    html {<main><h1>This page is unavailable to your account</h1><a href="/">Home</a></main>}
+  }
+}
+```
+
+Replace a checked HTML block with `template "pages/errors/not-found.ax.html";`
+to organize the same markup externally. Definitions may live in imported modules,
+including namespaced layouts. Declare at most one interface per status code,
+400–599. The first field is title, followed by one html/template/view definition.
+Styles come from design.css or application/module CSS blocks, preserving page CSP.
+
+Bindings are error.status (integer), error.message (the standard HTTP status
+phrase) and error.path (path only, without query values). Values are escaped. The
+framework never passes raw SQL errors, exception details, request bodies, tokens
+or private session values into the error template. Define application-specific
+explanatory text in your own template.
+
+Custom error content is applied to GET navigation requests that accept text/html
+with a positive quality value. The original HTTP status, cookies, security headers
+and no-store policy remain. JSON requests, POST actions, authentication APIs,
+internal browser APIs, file/public-asset routes and health/style resources retain
+their original response contract. A 404 stays a 404; rendering a branded screen
+does not convert an authorization failure to a success response.
+
+Error rendering does not connect to services or fetch application records. It can
+therefore work during a database outage. Authentication display bindings are
+anonymous/empty in this context, even when the failed request had a session.
+Error templates cannot contain auth forms, transitions or upload actions. Link
+to a normal page for an operation that needs current authentication/data. Client
+components remain available for local interface behavior.
+
+Ordinary template node/depth/output budgets still apply. If an error interface
+cannot render safely, the original error response is preserved. Early transport,
+URI-size, server-capacity and rate-limit rejections deliberately use the minimal
+response; an overloaded server does not perform extra template work.
+
+Reactive navigation still uses the browser runtime's existing error behavior;
+this feature does not introduce arbitrary application error-code routing or replace
+application-owned form validation/loading controls. Those controls remain editable
+HTML/client code. Author explicit pages and policies for normal application flows.
+
+
+# Source: 0.0.3-dev.5/getting-started.md
+
+# Getting started
+
+## Start from the GitHub template
+
+Choose **Use this template** on the template repository, create your own repository,
+clone it and enter its directory. You edit that application's files and commit
+them to your own repository. No framework source checkout is needed.
+
+If `Dockerfile` and `compose.yaml` are supplied, install Docker Desktop, or Docker
+Engine plus Compose. From the project directory:
+
+```sh
+docker compose up --build
+# In another terminal:
+docker compose exec app axiom check
+docker compose exec app axiom test
+# Stop when finished:
+docker compose down
+```
+
+Open http://localhost:3000. The container supplies AXIOM, Rust/Cargo and the C
+linker. This template uses Linux ARM64; Docker on another architecture may use
+emulation. The first image/build may download dependencies. Ordinary changes are
+watched automatically. Container builds are Linux builds, even on a Mac.
+
+The application directory is mounted into the container. Keep SQLite/storage
+writable and private to the server account. SQLite should live on local writable
+disk, not network/shared multi-writer storage. The native workflow below avoids
+host/container filesystem differences. Schema-2 AXIOM itself does not provision
+PostgreSQL, MySQL, OIDC, SMTP, S3 or ClamAV through these commands.
+
+## Native CLI workflow
+
+Download the matching AXIOM archive and its `.sha256` from the template repository's
+**Releases** page. Choose `macos-aarch64` for Apple Silicon or `linux-aarch64` for
+ARM64 Linux; no x86-64 package is promised. Check the downloaded checksum, extract
+it and follow its `install.sh` instructions. The installer needs Python 3.9+ and a
+POSIX shell. Native application builds need Rust/Cargo 1.91.1, a C linker and
+compatible system libraries. Install those through your OS/toolchain provider.
+Node is optional for external JavaScript tooling; it is not a production runtime.
+
+```sh
+axiom --version
+# Existing cloned application:
+cd /path/to/your-app
+axiom check
+axiom test
+axiom dev
+```
+
+Or create a separate project with the installed CLI:
+
+```sh
+axiom create /path/to/my-app
+# Optional editable native auth pages, in a NEW directory:
+axiom create /path/to/account-app --auth
+```
+
+`create` refuses existing destinations. It does not add files to an existing
+clone. `--minimal` creates only `app.ax`, `design.css` and `axiom.lock`; it cannot
+be combined with `--auth`. Add central configuration before making a minimal app
+stateful with SQLite; the three-file starter does not select schema-2 providers.
+
+## What each file/folder does
+
+| Path | Your responsibility |
+|---|---|
+| `app.ax` | Required entry point: app name, capabilities, declarations and explicit imports |
+| `design.css` | App-wide authored CSS, served as `/style.css` |
+| `axiom.config.toml` | Operational profiles, service choices, resource bounds and secret references |
+| `axiom.lock` | Matching framework/compiler/runtime/SDK/format/toolchain versions; review upgrades explicitly |
+| `state/` | Optional feature `.ax` modules; group related entities/actions/effects together |
+| `pages/` | Optional `.ax` page modules and compiled `.ax.html` page templates |
+| `components/` | Optional `.ax` component modules and `.ax.html` layouts/components |
+| `public/` | Intentionally public embedded resources, requested at `/public/filename.ext` |
+| `client/` | Optional trusted browser ESM/vendor code; declare a root client entry to embed it |
+| `tests/` | Application-owned JSON router tests run by `axiom test` |
+| `README.md` | Short startup instructions and a link to official versioned documentation |
+| `migrations/` | Your retained reviewed proposals/migration history; files are not applied just by appearing here |
+| `.env`, `.env.development`, `.env.testing` | Ignored private local values; never commit real secrets |
+| `.env.example` | Public variable names and safe placeholders for colleagues |
+| `storage/` | Ignored private SQLite file/receipt, files, mail, auth key and logs, created when needed |
+| `.axiom/` | Ignored generated local tooling/legacy state; not authored business code |
+| `dist/` | Ignored compiled output, manifest, SQL, plan, SDK and native server; do not edit generated code |
+
+Folders do not register routes, entities or services. A `.ax` file is loaded only
+by an explicit import. A template is loaded only by a page/component declaration.
+You can keep the entire app in `app.ax`; [modules](modules.md) are optional.
+
+## Daily loop
+
+Edit source → `axiom check` → `axiom test` → inspect with `axiom dev` in a browser.
+`check` compiles and validates configuration without opening services. `dev` uses
+the development profile and watches imported source/templates, CSS, public/client
+resources and configuration. Invalid edits retain the last valid running app.
+Reactive apps also poll for development browser refresh. Test UI changes in a
+browser; JSON router tests do not test DOM behavior or provider login.
+
+Use `axiom doctor` for selected-provider/toolchain diagnostics. It does not install
+or provision services. Opening an existing SQLite database may harden permissions
+and enable WAL. See [configuration](configuration.md) for profiles and secrets,
+and [build/deploy](build-and-deploy.md) for release commands.
+
+
+# Source: 0.0.3-dev.5/index.md
+
+# AXIOM application developer guide
+
+These official versioned guides document the public language, CLI
+and service/configuration contracts for 0.0.3-dev.5. It requires no framework-source
+checkout and contains no operator credentials or private repository links.
+
+| What you want to do | Read |
+|---|---|
+| Start a GitHub template, understand folders and commands | [Getting started](getting-started.md) |
+| Understand `app.ax`, types, permissions and business logic | [Application language](application-language.md) |
+| Retrieve single records, collections and related objects | [Queries and relationships](queries-and-relationships.md) |
+| Build a complete small feature with file paths and tests | [Customer feature](customer-feature.md) |
+| Split the same app into features, imports and namespaces | [Modules](modules.md) |
+| Keep HTML/CSS/JS inline in app.ax | [Inline development](inline-development.md) |
+| Implement native accounts and all authentication operations | [Native authentication](native-authentication.md) |
+| Build HTML layouts/components, forms and browser interactions | [Pages and client code](pages-and-client.md) |
+| Design branded HTTP error responses | [Error pages](error-pages.md) |
+| Configure large files, verification and signup modes | [Uploads and registration](uploads-and-registration.md) |
+| Compose branded authentication and transactional mail | [Mail and templates](mail-and-templates.md) |
+| Understand compilation, runtime and security boundaries | [Application architecture](architecture.md) |
+| Choose database, auth, sessions, storage, mail and workers | [Services](services.md) |
+| Look up supported keys, defaults, values and secret handling | [Configuration reference](configuration.md) |
+| Review database changes, rollback and seed data | [Database migrations](database-migrations.md) |
+| Test, build, deploy and change an existing app | [Build and deploy](build-and-deploy.md) |
+
+You write your model, policies, constraints, actions, templates, styles, trusted
+browser integrations and application tests. AXIOM checks declarations, generates
+queries, validates and authorizes actions, manages sessions/transactions/versions,
+handles declared file policies and durable effects, and serves the compiled UI.
+There is no AI requirement at runtime and no mandatory JavaScript framework.
+
+You still operate production disk/database, HTTPS ingress, secrets, backups,
+process supervision and external providers you select. Hiding UI never grants or
+revokes server access; policies and authenticated server actions do that.
+
+## Current limits
+
+SQLite/MySQL reject multi-entity workflows and arithmetic SQL predicates; use
+PostgreSQL for those features. OIDC and built-in audit/job administration HTML
+are PostgreSQL-only. Reviewed migration proposals, custom SQL, history and explicit rollback work on
+all three providers. Automatic planning covers conservative nullable additions and
+compatible policy/metadata changes; broader changes need complete operator-authored
+SQL. Automatic provider conversion, backups and online migrations are unavailable. Reactive updates fetch authorized full SSR HTML;
+server-push subscriptions are not implemented. MFA/passkeys/social login are not
+implemented. See [service boundaries](services.md) before choosing a provider.
+
+The public template contains application source and a short README linking to this separate documentation. Current native
+builds also emit the embedded SDK into ignored `dist/native/sdk` for compilation.
+This does not require framework repository access, but it does mean the current
+SDK implementation is available to someone performing a native build. Do not
+store secrets in generated code or treat that directory as confidential.
+
+
+# Source: 0.0.3-dev.5/inline-development.md
+
+# Inline and modular application development
+
+AXIOM accepts dynamic checked HTML, CSS and ES modules directly in `app.ax`.
+Inline HTML and external `.ax.html` are parsed by the same HTML5 loader and lowered
+to the same checked UI nodes. Authorization, escaping, forms, components/slots,
+conditions, iteration, reactive updates and uploads have the same contracts.
+
+Legacy `html "<p>literal</p>";` is still static trusted markup with no interpolation.
+Use `html { ... }` for checked dynamic templates. Existing typed `view` also works.
+Custom `ax-use`, `ax-slot` and `ax-fill` tags need explicit closing tags, as in HTML5; a self-closing slash does not close a custom HTML element.
+Raw blocks accept balanced braces; use triple-quoted literals for embedded source
+with unmatched literal braces (for example, a JS regex). Source/expansion budgets
+apply equally to one large file and modular imports.
+
+## A complete single-file browser application
+
+<!-- file: app.ax -->
+```axiom
+app InlineGreeting {
+  reactive true;
+  css {
+    main { max-width: 40rem; margin: 4rem auto; font-family: system-ui; }
+    button { padding: .6rem 1rem; }
+  }
+  client {
+    import {register} from '/_axiom/client.js';
+    register('greeting', (element, props, api) => {
+      api.listen(element.querySelector('button'), 'click', () => {
+        element.querySelector('output').textContent = 'Hello ' + props.name;
+      });
+    });
+  }
+  component Greeting {
+    prop name:text;
+    client "greeting";
+    html {
+      <section><p>Welcome {{props.name}}</p><button type="button">Say hello</button><output aria-live="polite"></output></section>
+    }
+  }
+  page "/" {
+    title "Greeting";allow [anonymous];
+    html {
+      <main><h1>My application</h1><ax-use component="Greeting" name="Developer"></ax-use></main>
+    }
+  }
+}
+```
+
+Replace the starter's home test too:
+
+<!-- file: tests/home.json -->
+```json
+[{"path":"/","status":200,"contains":"My application"}]
+```
+
+Create a fresh application, replace the two files above and run:
+
+```sh
+axiom check
+axiom test
+axiom dev
+```
+
+Open http://localhost:3000. No database,
+external mail service, Node runtime or framework source checkout is required.
+The CLI still needs the documented native build toolchain.
+
+Inline CSS is appended after `design.css` at `/style.css`. It can also live in an
+imported module; import order determines cascade order. Inline JavaScript is emitted
+as a same-origin ES-module asset, not an executable script tag in the page. CSP
+therefore keeps unsafe-inline disabled. The browser module API is unchanged.
+Do not embed secrets in JS/CSS/templates: these are intentionally browser-visible.
+
+## Authentication and dynamic data
+
+```axiom
+page "/login" {
+  title "Sign in";allow [anonymous];guestRedirect "/account";
+  html {
+    <main class="auth-page">
+      <h1>Welcome back</h1>
+      <form ax-auth="login">
+        <label>Email<input name="email" type="email" required></label>
+        <label>Password<input name="password" type="password" required></label>
+        <input type="hidden" name="redirect" value="/account">
+        <button>Sign in</button><p data-ax-error role="alert"></p>
+      </form>
+    </main>
+  }
+}
+```
+
+This is a page declaration to add to an app with enabled identity, the native
+provider and an authored /account destination. All authentication operation forms
+are covered in the [native reference](native-authentication.md).
+
+For entity/asset data, declare the same `data`/`record` bindings and selected fields
+as external templates. Use `ax-each`, `ax-if`, `ax-action`, `ax-record`, `ax-upload`,
+`ax-use`, `ax-slot` and `ax-fill` unchanged. Form endpoints and security fields are
+compiled, not manually supplied by HTML. Inline markup cannot add arbitrary event
+handlers, script/style tags or unsafe URLs. Use CSS/client blocks for authored code.
+
+## Inline component modules
+
+Instead of registering a component from the root entry, its own inline client
+can export its setup function:
+
+```axiom
+component Counter {
+  client {
+    export default function(element, props, api) {
+      let count = 0;
+      api.listen(element.querySelector('button'), 'click', () => {
+        element.querySelector('output').textContent = String(++count);
+      });
+      return () => { /* release library resources */ };
+    }
+  }
+  html {<section><button type="button">Count</button><output>0</output></section>}
+}
+```
+
+AXIOM emits/imports this module and registers its private component name through
+the same lifecycle bridge. Do not register that private name yourself. Setup gets
+frozen typed props, cancellation/cleanup, listeners and state helpers. JavaScript
+syntax/runtime errors remain browser diagnostics, as with external ES modules.
+
+For literal code with unmatched braces:
+
+```axiom
+client """export const closingBrace = /}/;""";
+```
+
+## Equivalent external organization
+
+Replace a page's `html { MARKUP }` with `template "pages/name.ax.html";` and place
+the same markup in that file. Replace a component's HTML similarly. Move root JS
+into `client/main.js` and declare `client "client/main.js";`. Move CSS into
+`design.css`. Imports can split entities, transitions, templates/components/pages
+and CSS into `.ax` modules; root capabilities remain in the root app.
+See [modules](modules.md) for complete equivalent feature code and namespaces.
+
+Third-party ES modules can be imported by either inline or external client code.
+Ship vendor assets under client/ with exact package versions/checksums as described
+in [client libraries](pages-and-client.md). AXIOM does not fetch CDN code, run npm,
+or turn a package name into a dependency installer. Vendored code stays subject
+to the same budgets and CSP; an inline entry may import ordinary external vendor
+files. Inline email templates use their own documented email capability contract;
+page HTML does not send mail by itself.
+
+
+## Inline library source and exact-byte literals
+
+Use a delimiter-framed literal when source contains unmatched braces or embedded
+triple quotes. The closing delimiter occupies its own line. The newline before
+that delimiter belongs to the source and therefore to its checksum.
+
+```axiom
+library Example {
+  version "1.0.0";
+  sha256 "43911a549b32fc079e941eb0153d2e1c19d0fd233b4ec22a7fdd7fa02f02f0ff";
+  javascript <<EXAMPLE
+export const label = "Pinned module";
+EXAMPLE;
+}
+client {
+  import {label} from '/_axiom/client/libraries/Example.js';
+  console.log(label);
+}
+```
+
+Place both declarations in the app block. AXIOM validates an exact version and
+SHA-256 of the literal UTF-8 bytes and emits an ordinary same-origin module.
+It does not fetch a library merely because a name/version is declared. Use this
+for actual vendored browser-compatible ES modules, preserve upstream licensing,
+and declare each dependency it imports. Change the checksum when its bytes change.
+Library declarations may also be namespaced through module imports; their emitted
+asset paths include that qualified name. External vendored files remain supported.
+
+
+# Source: 0.0.3-dev.5/mail-and-templates.md
+
+# Branded mail and reusable templates
+
+Application authors control email content, subject, HTML/text design, sender and
+reply-to. `axiom.config.toml` selects private capture or SMTP and holds secret
+references; the framework creates tokens and owns validation/encryption/durable
+queue execution. Templates cannot read arbitrary files, credentials or databases.
+
+## A reusable template
+
+```axiom
+component EmailLayout {
+  prop title:text;
+  html {
+    <main><h1>{{props.title}}</h1><ax-slot></ax-slot></main>
+  }
+}
+email WelcomeEmail {
+  input name:text(1,120);
+  subject "Welcome, " + input.name;
+  text "Thank you for joining us, " + input.name;
+  from "Gather <hello@example.test>";
+  replyTo "support@example.test";
+  html {
+    <ax-use component="EmailLayout" title="Welcome to Gather">
+      <p>Hello {{input.name}}. We are glad you are here.</p>
+    </ax-use>
+  }
+}
+```
+
+`input` fields declare the typed rendering contract; up to 64 inputs are supported.
+`subject` is required and renders to at most 200 bytes without header controls.
+`text` is optional; its fallback is the rendered subject for application emails.
+Supply a real plain-text alternative for accessibility and non-HTML clients.
+`from` and `replyTo` are optional literal mailboxes. Omitted from uses mail.from;
+an SMTP provider may restrict/replace sender identities. No dynamic header values
+or newline injection is accepted.
+
+Replace the HTML block with `template "emails/welcome.ax.html";` for an external
+file containing the same markup. Both paths use the HTML5 loader and checked UI
+tree. Pure components/layouts/slots and typed conditions work. Browser/auth/action/
+upload directives and client modules do not execute in an email. Text and dynamic
+attributes are escaped. Use absolute HTTPS links in real mail; development can
+render HTTP links. JavaScript/data/credentialed unsafe links are rejected.
+
+Trusted literal email CSS can use style attributes/style blocks; interpolated CSS
+is rejected. Browser page templates retain their separate CSP/attribute rules.
+Scalar lists are typed and bounded, for example `input items:list text(1,120) limit 20;`.
+Iterate with `<li ax-each="item in input.items">{{item.value}}</li>`. List limits
+are 1–10000 (default 1000); item types and the overall message/node budget still
+apply. Nested list templates and file attachments remain unsupported.
+
+## Transactional application mail
+
+```axiom
+effect SendWelcome {
+  input recipient:email;
+  input name:text(1,120);
+  mail;
+  to input.recipient;
+  template WelcomeEmail;
+  attempts 3;
+}
+```
+
+Each template input must be present with a matching name/type/nullability on the
+effect. Additional effect inputs can select recipients or provide other values.
+Emit typed arguments explicitly from an ordinary transition on any database:
+`emit SendWelcome {recipient input.email;name row.name;};`. Input expressions use
+that transition's actual input projection; row expressions refer to the resulting
+record (or the deleted record for delete effects). Field/role disclosure remains
+checked. PostgreSQL workflows can also emit typed values with their existing
+emit syntax. Scalar-list arguments can come from typed workflow inputs. Portable
+workflows remain unsupported; use ordinary transitions for portable business mail.
+
+The runtime validates arguments and renders bounded content before queueing it in
+the business transaction. A rollback emits no job. Delivery retries use captured
+content; they do not rerender a template against later data. Contract changes can
+block older jobs for operator review, as with other effect changes. Retry attempts
+are 1–10; SMTP relay acceptance is not proof the message reached a human inbox.
+External outcomes can be ambiguous and need reconciliation.
+
+## Native authentication templates
+
+```axiom
+email VerificationEmail {
+  input verificationUrl:text;
+  input appName:text;
+  subject "Verify your " + input.appName + " account";
+  text "Confirm your email at " + input.verificationUrl;
+  from "Gather <hello@example.test>";
+  html {
+    <h1>Welcome to Gather</h1>
+    <p>Confirm your email to unlock publishing.</p>
+    <a href="{{input.verificationUrl}}">Confirm email</a>
+  }
+}
+identity {
+  enabled true;roles [host];registration public;
+  emailVerification optional;
+  verificationEmail VerificationEmail;
+}
+```
+
+Keep identity at the root app. Email/layout definitions may be inline or imported
+modules; namespaced references are explicit. Configure the native provider. A
+hook can declare only the framework variables available for that event:
+
+| Hook | Queued when | URL variable |
+|---|---|---|
+| verificationEmail | Successful new public account requiring/allowing verification, or resend | verificationUrl |
+| recoveryEmail | Forgotten-password request for a known active account | resetUrl |
+| emailChangeEmail | Authenticated request to confirm a new address | confirmationUrl |
+| welcomeEmail | Successful public account creation, if configured | No token URL |
+| passwordChangedEmail | Password change or successful reset, if configured | No token URL |
+| invitationEmail | Operator native invitation, if configured | resetUrl |
+| securityEmail | Login/logout, verification/reset/email confirmation, account/security changes and tenant/session operations, if configured | No token URL |
+
+All events can declare `email:email`, `appName:text`, `event:text` and `url:text`.
+For token events url is the secure action URL; other notifications use the public
+application origin. Token URLs are generated by the framework, not accepted from
+registration requests. The template cannot change token purpose, destination,
+expiry, user or validation rules. A purpose-specific URL variable is rejected on
+the wrong event. Omitted hooks retain secure default confirmation/recovery emails;
+welcome/security/password-change extra notifications are sent only when configured.
+
+A template without text retains the framework's plain-text action URL alternative
+for token messages. Native mail jobs encrypt rendered content and links; the
+private key must accompany backups. Auth hooks queue inside their native action's
+transaction. Operator invitation account creation commits before its optional
+email queue step; a queue error states that the account already exists. Use recovery
+or repair configuration, rather than overwriting an existing account/role.
+
+## Local capture and capacity
+
+```toml
+[mail]
+driver = "log"
+path = "storage/mail"
+from = "Gather <noreply@localhost.invalid>"
+max_message_bytes = 1048576
+max_messages = 500
+max_bytes = 16777216
+retention_seconds = 604800
+```
+
+`max_message_bytes` bounds combined text/HTML content, 1024–4194304 bytes within
+the template rendering budget. The source/node/expansion limits still apply.
+Mailbox max_bytes includes JSON framing/escaping, so its capacity must cover the
+messages you want to retain. SMTP/provider limits may be lower. Capture is private
+and development/testing only; production requires SMTP rather than pretending mail
+was delivered. Store credentials in private environment references.
+
+```sh
+axiom mail list
+axiom mail show --id MESSAGE_UUID
+```
+
+These commands reveal privileged private links; never expose their output through
+application pages or commit captured messages. An accepted SMTP result means the
+relay accepted the message. DNS/domain authorization, bounce handling, recipient
+inbox placement and provider delivery webhooks are not managed by this contract.
+
+## Preview and private browser inbox
+
+```sh
+# values.json contains a JSON object matching the chosen template inputs:
+axiom mail preview --template WelcomeEmail --data values.json
+# An explicit development tool, separate from application routes:
+axiom mail inbox --bind 127.0.0.1:3025
+```
+
+Preview returns subject/text/HTML/header JSON without sending or queueing a message
+and without connecting to a database/SMTP server. Input JSON is limited to 64 KiB.
+The selected profile's message limit and URL restrictions apply.
+The inbox command prints a private fragment-capability URL. Open that URL locally;
+the key is exchanged for an HttpOnly SameSite cookie and removed from browser
+history. APIs require this capability. HTML previews run in a sandbox with scripts,
+forms, remote images and top-level navigation blocked. Plain text can be copied
+for opening a confirmation link in your app. Refresh lists newly captured mail.
+
+Only development/testing log capture and loopback binds are permitted. There is
+no production mail inbox route or unauthenticated application mailbox. Keep the
+printed URL private; Ctrl-C terminates the tool and invalidates its session.
+
+
+# Source: 0.0.3-dev.5/modules.md
+
+# Single-file and modular applications
+
+Both approaches build the same kind of application. Modules organize declarations;
+they are not separate servers, packages, databases or frontend applications.
+There is still one `app.ax`, central configuration, compiled application and
+security model. Start in one file and split when it helps your team.
+
+## Keep everything in `app.ax`
+
+The [customer tutorial](customer-feature.md) puts its entity, actions, derivation,
+component bindings and routes in `app.ax`. That is a supported design. HTML/CSS can
+still be external while all `.ax` declarations remain in that file.
+
+## Split the same customer feature
+
+After completing the tutorial, create `state/customers.ax` with this exact content.
+Move (do not duplicate) its Customer/transition/derivation declarations out of
+`app.ax` and add `import "state/customers.ax";` inside the root app block.
+Keep identity/reactive settings, components and all page declarations in the root.
+No operational configuration or tests need changing.
+
+<!-- file: state/customers.ax -->
+```axiom
+module CustomerFeature {
+  entity Customer {
+    name:text(1,120);
+    email:email;
+    owner:ref User;
+    read [member] owned owner;
+    create [member] owned owner;
+    update [member] owned owner;
+    delete [member] owned owner;
+    index [name];
+  }
+  transition AddCustomer on Customer {
+    allow [member];create;set owner=actor.user;
+  }
+  transition EditCustomer on Customer {
+    allow [member];update;inputs [name,email];
+  }
+  transition DeleteCustomer on Customer {allow [member];delete;}
+  derive CustomerCount on Customer {allow [member];count;}
+}
+```
+
+Your structure becomes:
+
+```text
+app.ax                  # root capabilities, import, component and routes
+state/customers.ax      # complete business feature
+pages/customers.ax.html # list/create UI
+pages/customer.ax.html  # edit/delete UI
+components/             # editable layouts/auth components
+axiom.config.toml        # one operational config for the whole app
+```
+
+Run `axiom check` and `axiom test` again. An unaliased import preserves the names
+`Customer`, `AddCustomer`, etc. Splitting the file without changing declarations
+or names does not require a database migration. Rebuild for production as usual.
+Moving/renaming a file does require updating imports, but is different from
+renaming an entity or adding an import namespace.
+
+## Import rules
+
+```axiom
+import "state/customers.ax";
+import "state/catalogue.ax" as Catalogue;
+```
+
+These are declarations **inside** an `app` or `module` block. Paths are relative
+to the importing `.ax` file, not the shell's working directory. Nested imports are
+allowed. Only explicitly imported files load; there are no folder scans, glob
+imports, exports, package downloads or JavaScript-style default imports.
+An imported file must start with `module Label { ... }`, not `app`.
+
+The module label describes the source unit. `module CustomerFeature` alone does
+**not** introduce a namespace. Without `as`, its declarations share the importing
+namespace and can be referenced by other unaliased modules in that namespace.
+Declaration order across loaded files does not determine database-table order.
+Duplicate definitions, unknown references and import cycles fail compilation.
+Paths/symlinks cannot escape the application directory. Current budgets are
+128 module files and depth 32, 1 MiB per source and 4 MiB combined source.
+
+## Namespaces: use `as` explicitly
+
+For a self-contained feature, `import "state/catalogue.ax" as Catalogue;` prefixes
+its entity/action/derive/effect/asset/component/workflow names. A module containing
+`Product` and `AddProduct` becomes `Catalogue.Product` and `Catalogue.AddProduct`.
+The caller uses qualified names, for example:
+
+```axiom
+page "/catalogue" {
+  title "Catalogue";allow [member];
+  list Catalogue.Product [name];
+  form Catalogue.AddProduct;
+}
+```
+
+Inside that imported module, use its local names (`Product`, `AddProduct`). Nested
+aliases accumulate (`Catalogue.Inventory.Item`). Routes remain the explicitly
+written URL strings; an alias does not add `/catalogue` to a route automatically.
+Do not import two pages with the same route and expect namespacing to resolve it.
+
+Namespaces affect compiled declaration/physical entity names. Adding/removing an
+alias on an existing stateful feature is a schema/name change, not a cosmetic
+folder move, and is not automatically migrated. Choose stable names.
+
+## Cross-module relationships and actions
+
+For shared domain models, unaliased modules are the simplest choice. For example,
+import both `state/customers.ax` above and this `state/notes.ax` at the root:
+
+```axiom
+module NotesFeature {
+  entity Note {
+    body:text(1,500);
+    customer:ref Customer;
+    owner:ref User;
+    read [member] owned owner;
+    create [member] owned owner;
+    delete [member] owned owner;
+  }
+  transition AddNote on Note {allow [member];create;set owner=actor.user;}
+  transition DeleteNote on Note {allow [member];delete;}
+}
+```
+
+`Customer` resolves to the shared Customer declaration. Modules do not duplicate
+identity or weaken row/reference permissions. A PostgreSQL workflow in another
+unaliased module can compose these declared entities/actions within the same
+transaction; portable workflow restrictions still apply.
+
+Within an aliased module, references are qualified relative to that module's
+namespace. There is no implemented absolute/root namespace escape syntax. Do not
+assume an aliased Notes module's `ref Customer` points to a root sibling Customer;
+it points to `Notes.Customer`. Use unaliased shared-domain modules, or keep the
+referenced declarations/imports inside the same namespaced feature.
+
+## Moving pages and components
+
+A `.ax` page module contains `page "/customers" { ... }` declarations; it is not
+an HTML template. A `.ax.html` file contains markup and must be referenced by a
+page/component `template` statement. Component declarations and their templates
+are separate too.
+
+Template paths are relative to the `.ax` file that declares them. If a page moves
+from root `app.ax` to `pages/routes.ax`, change `template "pages/customers.ax.html";`
+to `template "customers.ax.html";`. If it moves to `state/customers.ax`, use
+`template "../pages/customers.ax.html";`. Such relative paths must still resolve
+inside the project. Imports are anchored to their own importing file similarly.
+
+Only the root declares identity, roles/operators/registration, tenancy, reactive
+mode and the client entry. A module can define business entities/actions/effects,
+derivations, assets, components and pages. Central services/profiles stay in
+`axiom.config.toml`; modules cannot secretly provision services or grant roles.
+
+## Practical choices
+
+Group related model, policies, transitions and effects into one feature module.
+Split page/component modules only when it improves navigation. Keep shared models
+unaliased when several features use them; use aliases for self-contained features
+or collisions. There is no mandatory `models/`, `controllers/` or API directory.
+Run the same `check`, `test`, `dev`, `build` and migration commands for either style.
+
+
+# Source: 0.0.3-dev.5/native-authentication.md
+
+# Native authentication reference
+
+This reference describes the current 0.0.3-dev.5 source update. Older archives can
+contain a different parser. Native authentication runs on SQLite, MySQL and
+PostgreSQL; OIDC remains a separately configured PostgreSQL adapter.
+
+## Capability declaration and configuration
+
+```axiom
+identity {
+  enabled true;
+  roles [member,operator];operators [operator];
+  session 86400;
+  registration public;
+  emailVerification required;
+}
+```
+
+```toml
+[auth]
+provider = "native"
+verification_page = "/verify"
+reset_page = "/reset"
+email_change_page = "/confirm-email"
+```
+
+| Property | Type/default | Meaning |
+|---|---|---|
+| `enabled` | boolean, false | Enable identity/session capabilities |
+| `roles` | role list, member when enabled/omitted | Application roles; anonymous/authenticated are reserved |
+| `operators` | role list, empty | Explicit operator capability, never universal row authority |
+| `session` | seconds, 86400 | 60–31536000; operational session_max_seconds can shorten it |
+| `registration` | public/invitationOnly/disabled, invitationOnly | Application self-registration policy |
+| `registrationRole` | role, absent | Legacy public signup or explicit safe role for public with ambiguous roles |
+| `emailVerification` | required/optional/disabled, required | Login/access requirement; stored verification remains truthful |
+| `native` | legacy boolean, false | Accepted for compatibility; select the provider only in TOML |
+
+In optional mode users can log in before confirmation. Protect a feature with
+`require actor.emailVerified;` on a page/transition/workflow, or an entity policy
+such as `update [member] owned owner where actor.emailVerified;`. Required mode
+also refuses existing unverified native sessions. Disabled mode omits signup
+verification and rejects verify/resend; password recovery and sensitive email
+changes still require mailbox proof. It never falsely marks an unverified address
+verified. `actor.emailVerified` is a trusted boolean, not a role/request parameter.
+Use `auth.emailVerified` or `actor.emailVerified` in checked HTML. OIDC proof is not
+inferred from arbitrary claims; these native verification modes reject OIDC config.
+
+## Shared request and response contract
+
+Each form below works inside an inline `html { ... }` block or an external
+`.ax.html` template. Declare the containing page and enabled identity. The checked
+binding supplies method/action/CSRF; do not add them yourself. Every operation has
+an optional hidden `redirect`, default `/`, restricted to a local absolute path
+(no scheme, //, backslash, control characters or fragment).
+
+Forms submit POST /auth/OPERATION as URL-encoded fields. Non-reactive success is
+303 to redirect. With reactive true the bridge requests JSON, handles errors,
+rotates auth state and follows the redirect. JSON callers first GET /auth/state,
+retain its HttpOnly cookie, then send csrf in the JSON body plus exact same-origin
+Origin and application/json. Native action bodies are limited to 16 KiB. Unknown
+JSON fields are rejected, including role/verified/tenant-authority claims.
+
+JSON success is 200 with `ok`, `redirect` and a generic `message`. It does not prove
+an address exists or that a public account was created. Errors are bounded text
+with 400 invalid input, 401 unavailable credentials, 403 CSRF/authority/token policy,
+409 disabled verification or conflict, 429 persistent rate limiting, and provider/
+staging/database failures where applicable. Show data-ax-error and loading state;
+do not infer authority from a success message or hidden UI. Current failures do
+not provide a localized per-field error object.
+
+Email addresses currently use ASCII validation and a 254-byte bound; passwords
+are 12–1024 bytes. Argon2id hashes, not passwords, are persisted. Confirmation/reset
+links contain a 64-character token in the fragment, expire in 30 minutes and bind
+purpose, user, destination and credential generation. Tokens are single-use and
+hashed in the DB; native mail jobs encrypt the plaintext link. Never put tokens in
+query strings, analytics, logs or public storage. The browser bridge fills token
+inputs from the fragment and removes it from history. Without JS, let the user
+paste the token; a server cannot read URL fragments.
+
+Auth pages enable the browser bridge with `reactive true;` or a client entry.
+These controls need HTTPS, SMTP and private persistent key/storage in production.
+Keep storage/auth/mail.key with backups; losing/replacing it blocks pending native
+mail. Rate limits persist in the DB; add ingress per-client controls for internet
+use. No MFA/passkeys/social-login/idle-session policy is implemented.
+
+## Which pages must exist?
+
+Headless native APIs require no fixed HTML page set. For a browser UI, provide
+/login because protected-route links use it, and a private destination/account UI
+appropriate to the app. /register is needed only if you offer signup. Provide
+/verify for required/optional signup, /reset for recovery/invitations, and
+/confirm-email if email changes are exposed, or configure the corresponding
+local page paths above. /forgot, /check-email, /account, /tenants and session/error
+pages are developer-authored UI, not mandatory framework filenames. Registration
+policy does not automatically rewrite their explanatory text. Guest-only pages
+can use guestRedirect. Protected pages use allow and optional require; page UI
+never overrides entity/action authority.
+
+Use axiom create NEW_PATH --auth for editable starter pages. Existing apps must
+add/edit their own files; create does not merge or overwrite a clone.
+
+## Operation fields
+
+All operations accept optional `redirect`. All require framework-supplied CSRF
+and Origin, even logout/recovery. Required fields below are in addition to CSRF.
+Empty or invalid fields fail; account/session operations require an active session.
+
+| Binding | Required fields | Optional business fields |
+|---|---|---|
+| `ax-auth="register"` | `email`, `password` | None |
+| `ax-auth="login"` | `email`, `password` | None |
+| `ax-auth="logout"` | None | None |
+| `ax-auth="verify"` | `token` | None |
+| `ax-auth="resend"` | `email` | None |
+| `ax-auth="forgot"` | `email` | None |
+| `ax-auth="reset"` | `token`, `new_password` | None |
+| `ax-auth="password"` | `password`, `new_password` | None |
+| `ax-auth="email"` | `password`, `email` | None |
+| `ax-auth="email-confirm"` | `token` | None |
+| `ax-auth="deactivate"` | `password` | None |
+| `ax-auth="revoke"` | None | None |
+| `ax-auth="revoke-session"` | `session_id` | None |
+| `ax-auth="tenant"` | `tenant` | None |
+
+## Registration
+
+Public registration; invitationOnly returns the same generic response without creating an account. Disabled registration returns 403. Required/optional verification queue a confirmation; disabled verification does not. No role or verification flag is accepted from the browser.
+
+```html
+<form ax-auth="register">
+  <label>Email<input name="email" type="email" required></label>
+  <label>Password<input name="password" type="password" required minlength="12" maxlength="1024"></label>
+  <input type="hidden" name="redirect" value="/">
+  <button>Registration</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Login
+
+Active native account with a valid password. Required verification rejects unverified accounts with 401; optional/disabled permit login. Success rotates the session and CSRF value; call /auth/state again before subsequent API writes.
+
+```html
+<form ax-auth="login">
+  <label>Email<input name="email" type="email" required></label>
+  <label>Password<input name="password" type="password" required minlength="12" maxlength="1024"></label>
+  <input type="hidden" name="redirect" value="/">
+  <button>Login</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Logout
+
+An active session is revoked. The session cookie is cleared. No password is required; same-origin CSRF remains required.
+
+```html
+<form ax-auth="logout">
+  <input type="hidden" name="redirect" value="/">
+  <button>Logout</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Email verification
+
+Guest or signed-in browser with valid CSRF and an unexpired verification token. Disabled verification returns 409. Success proves the current mailbox, consumes tokens, advances credential generation and revokes sessions; sign in again.
+
+```html
+<form ax-auth="verify">
+  <label>Token<input name="token" type="text" required></label>
+  <input type="hidden" name="redirect" value="/">
+  <button>Email verification</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Resend verification
+
+Guest or signed-in browser; valid active account queues a fresh verification link. Unknown addresses receive the same generic response. Disabled verification returns 409. New tokens replace previous tokens for that purpose.
+
+```html
+<form ax-auth="resend">
+  <label>Email<input name="email" type="email" required></label>
+  <input type="hidden" name="redirect" value="/">
+  <button>Resend verification</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Forgotten password
+
+Guest or signed-in browser; active known accounts receive a reset link, unknown addresses receive the same generic response. This also provisions a first password for an operator-invited account. Invitations do not automatically send email.
+
+```html
+<form ax-auth="forgot">
+  <label>Email<input name="email" type="email" required></label>
+  <input type="hidden" name="redirect" value="/">
+  <button>Forgotten password</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Reset password
+
+Valid reset token proves mailbox ownership. Success sets the password, marks the mailbox verified, consumes outstanding tokens and revokes all sessions. Sign in afterward; there is no automatic login.
+
+```html
+<form ax-auth="reset">
+  <label>Token<input name="token" type="text" required></label>
+  <label>New Password<input name="new_password" type="password" required minlength="12" maxlength="1024"></label>
+  <input type="hidden" name="redirect" value="/">
+  <button>Reset password</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Change password
+
+Active session and correct current password. Updates the password and generation, revokes sessions and outstanding tokens. Sign in with the new password.
+
+```html
+<form ax-auth="password">
+  <label>Password<input name="password" type="password" required minlength="12" maxlength="1024"></label>
+  <label>New Password<input name="new_password" type="password" required minlength="12" maxlength="1024"></label>
+  <input type="hidden" name="redirect" value="/">
+  <button>Change password</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Request email change
+
+Active session and correct current password. Sends confirmation to the proposed address. The stored email remains unchanged until confirmation. Confirmation remains necessary even with emailVerification disabled.
+
+```html
+<form ax-auth="email">
+  <label>Password<input name="password" type="password" required minlength="12" maxlength="1024"></label>
+  <label>Email<input name="email" type="email" required></label>
+  <input type="hidden" name="redirect" value="/">
+  <button>Request email change</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Confirm email change
+
+A valid email-change token binds the destination and credential generation. Success changes the address, verifies it, consumes tokens and revokes sessions. An expired/replayed/stale token is rejected.
+
+```html
+<form ax-auth="email-confirm">
+  <label>Token<input name="token" type="text" required></label>
+  <input type="hidden" name="redirect" value="/">
+  <button>Confirm email change</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Deactivate account
+
+Active session and correct password. Deactivates the account and revokes sessions/tokens. This does not delete business data. Only an operator can reactivate the account.
+
+```html
+<form ax-auth="deactivate">
+  <label>Password<input name="password" type="password" required minlength="12" maxlength="1024"></label>
+  <input type="hidden" name="redirect" value="/">
+  <button>Deactivate account</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Revoke all sessions
+
+Active session, CSRF and Origin are required. No password field is required. Revokes every session and outstanding token; the caller signs out.
+
+```html
+<form ax-auth="revoke">
+  <input type="hidden" name="redirect" value="/">
+  <button>Revoke all sessions</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Revoke one session
+
+Active session. Use an opaque id from GET /auth/sessions, not a cookie/hash/user-supplied arbitrary account id. Only a session belonging to the current user can be revoked; revoking the current one clears its cookie.
+
+```html
+<form ax-auth="revoke-session">
+  <label>Session Id<input name="session_id" type="text" required></label>
+  <input type="hidden" name="redirect" value="/">
+  <button>Revoke one session</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## Switch tenant
+
+Requires tenancy true and an authoritative active membership. Use a tenant UUID from GET /auth/tenants; browser fields cannot create memberships or assign roles. Success rotates session and CSRF state.
+
+```html
+<form ax-auth="tenant">
+  <label>Tenant<input name="tenant" type="text" required></label>
+  <input type="hidden" name="redirect" value="/">
+  <button>Switch tenant</button>
+  <p data-ax-error role="alert"></p><span data-ax-pending hidden>Working…</span>
+</form>
+```
+
+## State, sessions and tenant discovery
+
+GET /auth/state returns authenticated, csrf and (when signed in) user id/email/role/
+tenant/emailVerified. GET /auth/sessions returns sessions with opaque ids and
+current/expiry metadata. GET /auth/tenants returns current-user memberships when
+tenancy is enabled. These routes do not expose password hashes, raw session
+cookies, pending tokens or operator credentials. Re-read state after login,
+tenant selection and revocation. Explicitly handle signed-in users who have not
+selected a tenant yet; this is separate from email verification.
+
+Operator account/tenant/invitation controls are documented in [services](services.md).
+Account invitation does not send mail automatically. Auth email customization and
+mail capability limits are documented separately; do not assume every proposed
+email event is currently emitted.
+
+## Branded authentication emails
+
+Choose reusable email templates with verificationEmail, recoveryEmail,
+emailChangeEmail, welcomeEmail, passwordChangedEmail, invitationEmail and
+securityEmail. Hooks are native capabilities, while generic application mail
+works independently of the identity provider. See [mail templates](mail-and-templates.md)
+for typed variables, event timing, complete markup and delivery/preview limits.
+
+## Authored native workspace chooser
+
+With native auth and `tenancy true;`, an explicit `page "/tenants"` replaces the
+default workspace chooser. If you omit it, the default chooser remains. OIDC
+currently retains its own tenant flow; selecting it with an authored /tenants
+page is rejected instead of silently ignoring that page.
+
+A signed-in user may not yet have a selected tenant. That user has no scoped data
+actor, so allow anonymous access to the chooser and guard its contents with
+`auth.authenticated`. This does not make membership discovery or switching public:
+GET /auth/tenants and POST /auth/tenant always validate the real session/membership.
+Never grant general entity access based on the chooser's page allow list.
+
+Add the following to an enabled native identity app with tenancy:
+
+```axiom
+component WorkspaceChooser {
+  client {
+    export default async function(element, props, api) {
+      const select = element.querySelector('select');
+      const button = element.querySelector('button');
+      const message = element.querySelector('[data-membership-status]');
+      try {
+        const response = await fetch('/auth/tenants', {
+          credentials: 'same-origin', signal: api.signal
+        });
+        if (!response.ok) throw new Error('Membership discovery failed');
+        const data = await response.json();
+        if (api.signal.aborted) return;
+        for (const membership of data.memberships) {
+          const option = document.createElement('option');
+          option.value = membership.id;
+          option.textContent = membership.name + ' (' + membership.role + ')';
+          select.append(option);
+        }
+        select.disabled = data.memberships.length === 0;
+        button.disabled = select.disabled;
+        message.textContent = select.disabled ? 'No active workspaces. Contact your administrator.' : '';
+      } catch (error) {
+        if (!api.signal.aborted) message.textContent = 'Could not load workspaces. Refresh to retry.';
+      }
+    }
+  }
+  html {
+    <section>
+      <form ax-auth="tenant">
+        <label>Workspace<select name="tenant" required disabled></select></label>
+        <input type="hidden" name="redirect" value="/">
+        <button disabled>Continue</button><p data-ax-error role="alert"></p>
+      </form>
+      <p data-membership-status role="status">Loading workspaces…</p>
+    </section>
+  }
+}
+page "/tenants" {
+  title "Choose workspace";allow [anonymous,authenticated];
+  html {
+    <main>
+      <h1>Choose your workspace</h1>
+      <section ax-if="auth.authenticated"><ax-use component="WorkspaceChooser"></ax-use></section>
+      <a ax-if="auth.authenticated==false" href="/login">Sign in</a>
+    </main>
+  }
+}
+```
+
+Inline component clients enable the browser bridge automatically. Change the
+markup, loading/error/empty messages, layout, styles and post-selection redirect
+for your application. Populate membership options with textContent rather than
+untrusted HTML. The framework-generated auth form retains CSRF, same-origin checks,
+validated membership selection and session rotation. The API returns only active
+memberships for the current user; it does not list all tenants.
+
+
+# Source: 0.0.3-dev.5/pages-and-client.md
+
+# Pages, layouts, components and optional JavaScript
+
+The [customer tutorial](customer-feature.md) contains complete page files. This
+page explains their bindings and how to extend them. Modules are covered
+[separately](modules.md); neither folders nor template filenames create routes.
+
+Inline `html { ... }`, root `css { ... }` and `client { ... }` are also supported.
+See the [complete inline example](inline-development.md); external organization is
+optional. Both dynamic HTML forms use the same compiler.
+
+## Declare data and a template
+
+```axiom
+page "/customers" {
+  title "Customers";allow [member];
+  data customers Customer [name,email];
+  template "pages/customers.ax.html";
+}
+component Layout {prop title:text;template "components/layout.ax.html";}
+```
+
+`Customer` and its policies must already exist. The page declares exactly the
+fields available to the template. Metadata `id`/`version` is provided for links
+and action bindings. The compiler checks names/types and permitted disclosure;
+templates cannot query internal credentials, sessions, secrets or arbitrary SQL.
+
+```html
+<!-- components/layout.ax.html -->
+<main><h1>{{props.title}}</h1><ax-slot></ax-slot></main>
+```
+
+```html
+<!-- pages/customers.ax.html -->
+<ax-use component="Layout" title="Customers">
+  <article ax-each="customer in customers">
+    <a href="/customers/{{customer.id}}">{{customer.name}}</a>
+    <p ax-if="auth.authenticated">{{customer.email}}</p>
+  </article>
+</ax-use>
+```
+
+`{{expression}}` escapes text/attributes. `ax-each="item in collection"` repeats an
+ordinary element; wrap a component in such an element to repeat it. `ax-if` gates
+markup with a typed boolean. Component props are explicit and typed (`text`,
+integer, boolean, UUID); components cannot reach undeclared caller rows/collections.
+Use `<ax-slot name="toolbar">` and caller `<ax-fill name="toolbar">` for named
+content, or unnamed `ax-slot` for default content. Collection props are unavailable.
+
+CSS is unrestricted authored `design.css`; use classes and ordinary HTML. Dynamic
+URLs are checked, and CSP restricts actual loads. Scripts, event attributes, inline
+style handlers, nested/unbound forms and raw executable HTML are rejected in typed
+templates. Use the optional client entry for JS. Static `.ax` `html "..."` is trusted
+literal markup with no interpolation, not a way to access dynamic fields.
+
+## Actions and forms
+
+```html
+<form ax-action="AddCustomer">
+  <label>Name<input name="name" required maxlength="120"></label>
+  <label>Email<input name="email" type="email" required></label>
+  <button>Add customer</button><p data-ax-error role="alert"></p>
+  <span data-ax-pending hidden>Saving…</span>
+</form>
+```
+
+Create/workflow forms omit a record. Update/delete forms add
+`ax-record="customer"` inside a bound row. AXIOM supplies endpoint, CSRF, record ID,
+version and idempotency fields. You supply the declared business inputs; browser
+validation is a convenience, and server contracts/policies remain authoritative.
+A declared nullable input must still be supplied as a value/null unless assigned
+by the server. Use `data-ax-redirect="/customers"` for a success destination,
+particularly after deleting a detail record. `data-ax-error` displays failures;
+`data-ax-pending` and `aria-busy` expose progress.
+
+`form ax-auth="login"` binds native auth actions. Its business field names are
+`email`, `password`, optional hidden `redirect`, and action-specific token/new
+password fields. The editable auth starter has complete forms. Use
+`form ax-upload="Photo" ax-record="customer"` with `<input name="file" type="file">`
+for a declared asset. These form bindings add security fields automatically.
+
+## Identity, details and search
+
+Bindings include `auth.authenticated`, `auth.email`, `auth.user`, `auth.role`,
+`auth.tenant`, `auth.csrf`, `auth.error`; auth presence never grants row authority.
+New `query` bindings provide direct single objects, nested relationships and
+custom pagination; see [queries](queries-and-relationships.md).
+For a legacy detail page, declare `record customers Customer [name,email];` on a
+`/customers/{id}` route and iterate its one authorized record in the template.
+`route.id` can filter related data, such as `where Note row.customer == route.id;`.
+`allow [anonymous]; guestRedirect "/account";` makes a guest-only page. Generic
+protected-route links use `/login`; retain that route/alias for custom login URLs.
+
+```html
+<label>Search<input type="search" name="q" data-ax-search value="{{query.q}}"></label>
+```
+
+Add `reactive true;` at the app root for async forms, search, navigation/history
+and DOM updates. Responses remain server-authorized. Keyed lists, dirty inputs,
+focus/selection and unchanged library components are preserved where relevant.
+Stale GET responses are fenced; 401/403/404 updates clear stale private content.
+There is no client-side database copy or trusted client role. Current updates
+fetch full authorized SSR HTML and run the page queries; minimal query scheduling,
+WebSockets and server-push subscriptions are not implemented.
+
+Small browser-only primitive state can use
+`data-ax-state='{"expanded":true}'`, a checkbox with `data-ax-model="expanded"`
+and content with `data-ax-show="expanded"`. State values are bounded primitive
+strings/numbers/booleans. They do not change or authorize persistent records.
+
+## Custom JS and libraries
+
+At the app root declare `client "client/main.js";`. A component can declare
+`client "greeting";` alongside its props/template. The template might contain
+`<button type="button">Greet</button>`. In `client/main.js`:
+
+```javascript
+import {register} from '/_axiom/client.js';
+register('greeting', (element, props, api) => {
+  const button = element.querySelector('button');
+  api.listen(button, 'click', () => { button.textContent = 'Hello'; });
+  return () => { /* dispose third-party resources here */ };
+});
+```
+
+Setup runs once per mounted component instance. Unchanged components retain their
+library-owned children; props/name changes cause cleanup/remount. Setup may be
+async: check `api.signal.aborted` after awaits. Return cleanup to release library
+instances. `api.listen`, `api.subscribe`, `api.state()` provide managed event/local
+state handling; an AbortSignal supports cancellation. Server-rendered props are
+frozen input, not an authority token. Use typed props for authorized server data.
+
+Native ESM/relative imports support lazy `import('./vendor/library.mjs')` without
+Node. `loadScript('/_axiom/client/vendor/library.js')` deduplicates lazy same-origin
+classic scripts. Exported `action(name,input,record)` calls authorized actions;
+`context()` returns current CSRF/identity; `refresh()` fetches authorized SSR after
+a custom file/integration operation. Custom server calls still need Origin/cookies,
+CSRF, validation and permission checks; JS cannot obtain raw server/database access.
+
+Vendor browser packages locally with licenses. Optional `client/packages.json`:
+
+```json
+{"packages":[{"name":"your-library","version":"1.2.3","files":{"vendor/library.mjs":"REPLACE_WITH_FILE_SHA256"}}]}
+```
+
+This is a manifest format example, not a ready checksum. Compute the real SHA256
+of the shipped file; mismatches fail compilation. Versions must be exact, package
+names unique. The manifest verifies files; AXIOM does not install/audit npm packages.
+Use an established optional bundler externally for npm resolution/tree shaking/
+code splitting, then point `client` at its output under `client/`. No bundler or
+Node production process is mandatory. Assets are embedded and ETag-revalidated.
+
+`client/` code and props are public to authorized page visitors. Never place
+provider tokens, private keys, environment files or server secrets there. CSP
+loads scripts/connects from self; it is not an arbitrary external CDN loader.
+
+
+Authored [HTTP error pages](error-pages.md) use the same HTML and component engine,
+with status/path bindings and a database-independent rendering context.
+
+
+# Source: 0.0.3-dev.5/queries-and-relationships.md
+
+# Queries and relationships
+
+Use `query` for typed single records, collections, paginated results and related
+records. The same bindings work in inline `html` and external `.ax.html` templates.
+Legacy `data`/`record` bindings remain available and keep their collection behavior.
+
+## Single records and reusable queries
+
+This declaration selects an authorized Album by its route UUID:
+
+```axiom
+query AlbumById {
+  input id:uuid;
+  from Album;
+  select [name,description];
+  where row.id == input.id;
+  firstOrFail;
+}
+page "/albums/{id}" {
+  title "Album";allow [host];
+  query album AlbumById {id route.id;};
+  html {
+    <main><h1>{{album.name}}</h1><p>{{album.description}}</p></main>
+  }
+}
+```
+
+Add these declarations to an app whose Album has the selected fields and whose
+read policy permits host. `firstOrFail` returns a single object and a 404 when no
+visible row matches. A hidden row and a missing row have the same result. `first`
+returns an object or null; guard optional objects with `ax-if="album != null"`.
+There is no need to iterate over a single object. `id` and `version` are included
+as read-only metadata alongside the explicit selected fields.
+
+A page may instead define its entire query inline:
+
+```axiom
+query album {
+  from Album;select [name,description];
+  where row.id == route.id;
+  firstOrFail;
+}
+```
+
+`route.id` exists on `/{id}` routes. Page query expressions may use `query.q`
+(text), `query.page` (zero-based integer), route and trusted actor bindings.
+Reusable declarations use typed `input` parameters and actor/row expressions;
+all arguments must be supplied exactly at the page binding. Parameter values are
+checked before execution and bound as data, never interpolated as SQL. Inputs are
+scalar types; list/record parameters are unavailable. Reusable queries can declare
+`allow [host];` to narrow their allowed page roles. This never grants entity access.
+
+`where` supports typed comparisons and `and`/`or`; null comparisons use null-safe
+semantics. Conditions may combine optional search, actor and route values. They
+cannot read unselected private fields unless those fields are themselves readable
+to every page role. There is no arbitrary request-key or SQL-string binding.
+
+## Explicit and inferred relationships
+
+```axiom
+entity Album {
+  name:text(1,120);description:text(0,500);owner:ref User;
+  hasMany photos Photo via album;
+  read [host] owned owner;
+}
+entity Photo {
+  name:text;album:ref Album;owner:ref User;
+  read [host] owned owner;
+}
+```
+
+`hasMany photos Photo via album;` declares that Photo.album references Album.id.
+Omit `via` only when there is exactly one matching reference. Ambiguity is an error.
+`hasOne cover Cover via album;` requires a unique index on Cover.album. A reference
+such as Photo.album automatically defines a belongs-to include named album. Use
+`belongsTo parent Album via album;` to give it an explicit different name.
+Relationships describe existing references; they do not add hidden write fields,
+create related rows, cascade deletes or grant read permissions.
+
+Fetch related data with explicit projections and per-parent limits:
+
+```axiom
+query album {
+  from Album;select [name,description];
+  where row.id == route.id;firstOrFail;
+  include photos {
+    select [name];orderBy name ascending;limit 20;
+    include album {select [name];}
+  }
+}
+```
+
+```html
+<h1>{{album.name}}</h1>
+<p>{{album.photos.count}} loaded photos</p>
+<figure ax-each="photo in album.photos">
+  <figcaption>{{photo.name}} in {{photo.album.name}}</figcaption>
+</figure>
+```
+
+Includes may filter/order their target rows and use the enclosing query's inputs.
+They preserve declared cardinality: hasMany is an array, hasOne/belongsTo is an
+object or null. A missing or unauthorized related record produces an empty array
+or null. Every include independently applies role, tenant, ownership, conditional
+read policy and field disclosure rules. Identity-internal User/Membership records
+are not general query entities; use an application profile entity for public data.
+Managed files can also be queried/included through the approved metadata projection below.
+
+Includes fetch one batch per relationship node using parent IDs and a per-parent
+window limit, rather than one database query per parent row. Nested includes are
+bounded. This avoids N+1 queries for this include path; it is not a universal SQL
+optimizer or a promise about unrelated legacy queries. Inverse reference indexes
+remain the developer's responsibility (`index [album];` on Photo).
+
+## Managed-file relationships
+
+Managed assets expose read-only filename, url, content_type, size and owner fields,
+plus id/version/created_at metadata. Declare an inverse relationship using owner:
+
+```axiom
+asset Photograph on Album {
+  allow [host];read [host];accepts [png,jpeg];
+  maxSize 16777216;quota 268435456;retention 604800;
+  verification structural;inline true;
+}
+```
+
+Inside the existing Album entity add `hasMany photographs Photograph via owner;`.
+Album needs both its read policy and an explicit authorized update policy for
+uploaders (for example `update [host] owned owner;`). An asset declaration does not
+grant permission to mutate its owner. Configure storage/upload capacity as usual.
+
+```axiom
+query album {
+  from Album;select [name];where row.id==route.id;firstOrFail;
+  include photographs {
+    select [filename,url,content_type,size];
+    orderBy created_at descending;limit 30;
+  }
+}
+```
+
+```html
+<figure ax-each="photo in album.photographs">
+  <img src="{{photo.url}}" alt="{{photo.filename}}" loading="lazy">
+  <figcaption>{{photo.filename}}</figcaption>
+</figure>
+```
+
+Only approved, unexpired files with a currently readable owner enter the query.
+Both asset read roles and owner role/tenant/ownership/conditional policies apply.
+Quarantined/verifying/rejected/deleting files, storage keys, checksums and internal
+state are unavailable. A direct `from Photograph` query follows the same rules;
+`include owner {select [name];}` can fetch its authorized application owner.
+`url` always points at the authenticated application file route. That route
+rechecks current authority/expiry/content integrity when used; the URL itself
+is not a public capability. Legacy asset `data` bindings remain supported.
+
+## Collections, counts and authored pagination
+
+```axiom
+query albums {
+  from Album;select [name];orderBy name ascending;
+  paginate;limit 20;
+}
+query total {from Album;count;}
+```
+
+```html
+<p>{{total.count}} visible albums</p>
+<article ax-each="album in albums.items"><h2>{{album.name}}</h2></article>
+<a ax-if="albums.hasPrevious" href='{{"/albums?page="+albums.previousPage}}'>Previous</a>
+<a ax-if="albums.hasNext" href='{{"/albums?page="+albums.nextPage}}'>Next</a>
+```
+
+Pagination exposes items, page, pageSize, hasPrevious, hasNext, previousPage and
+nextPage. Page indices start at 0. A lookahead row determines hasNext and is removed
+before related data is fetched or rendered. A separate `count` query counts only
+authorized rows, without includes/order/select. Apply the same where condition to
+both queries if the count should describe a filtered result. `.count` on an array
+counts loaded items, which can be limited; it is not an implicit database count.
+
+Omit paginate for a plain array (`many` is the default); iterate with
+`ax-each="album in albums"`. `orderBy FIELD ascending|descending;` accepts readable
+scalar fields. Default order is created_at ascending, with id as a stable tie
+breaker. Default limit is 25, allowed range 1–1000. Single-record queries fetch at
+most one record. New query ordering is independent of legacy page ordering.
+
+## Mutation and reactive boundaries
+
+Selected records retain their declared entity type. An authored update/delete
+form can use `ax-record="album"`, a loop alias or an included object path. AXIOM
+supplies record id/version and CSRF/idempotency fields. The action still performs
+its own current authorization/version checks; a read binding is not write authority.
+Uploads similarly need an authorized record of the asset's owner entity. Null
+optional records must be guarded before rendering a record action.
+
+When reactive mode is enabled, the view region depends on all its declared query
+entities and include targets. Refreshes still fetch authorized full SSR pages;
+server push and minimal query rescheduling are unavailable. Pagination, empty
+states, cards, tables and loading/error controls are authored application HTML/JS.
+
+## Bounds and remaining query work
+
+Read trees are limited to depth 8 and 64 nodes per page (and per reusable declaration). A page's new query
+executor permits 10,000 fetched rows and 4 MiB of result data in total, with a
+1 MiB per-row JSON ceiling; a resource error is explicit rather than returning a
+silently incomplete result. Include limits are intentional per-parent selections.
+Legacy read bounds and the separate interface output/node limits also apply.
+`query.q` is at most 200 bytes and page indices at most 10,000.
+
+This edition implements first/firstOrFail/many/paginate/count, typed scalar
+parameters, checked filters, explicit projections, ordering and batched nested
+reference includes on SQLite, PostgreSQL and MySQL 8. General-purpose joins,
+grouping/having, reusable query composition, arbitrary relationship predicates,
+relationship aggregates and advanced aggregates remain
+outstanding. Existing derivations support count and integer sum. Portable arithmetic
+predicates remain unavailable. Do not assume an ORM method exists unless documented.
+
+## Complete application example
+
+Start with the editable authentication scaffold:
+
+```sh
+axiom create album-demo --auth
+cd album-demo
+```
+
+Keep its configuration, auth HTML files and design.css. Replace app.ax with the
+complete code below. This example deliberately chooses optional verification and
+public member registration; the [native auth reference](native-authentication.md)
+explains the access implications. Photo is an application record here, not a
+managed upload asset.
+
+<!-- file: app.ax -->
+```axiom
+app AlbumDemo {
+  reactive true;
+  identity {
+    enabled true;roles [member];registration public;
+    emailVerification optional;
+  }
+  entity Album {
+    name:text(1,120);owner:ref User;
+    hasMany photos Photo via album;
+    read [member] owned owner;create [member] owned owner;
+  }
+  entity Photo {
+    name:text(1,120);album:ref Album;owner:ref User;
+    read [member] owned owner;create [member] owned owner;
+    index [album];
+  }
+  transition AddAlbum on Album {
+    allow [member];create;set owner=actor.user;
+  }
+  transition AddPhoto on Photo {
+    allow [member];create;set owner=actor.user;
+  }
+  query AlbumById {
+    input id:uuid;from Album;select [name];
+    where row.id==input.id;firstOrFail;
+    include photos {select [name];orderBy name ascending;limit 20;}
+  }
+  page "/albums" {
+    title "Albums";allow [member];
+    query albums {
+      from Album;select [name];orderBy name ascending;paginate;limit 10;
+    }
+    html {
+      <main>
+        <nav><a href="/account">Account</a></nav><h1>Your albums</h1>
+        <form ax-action="AddAlbum">
+          <label>Name<input name="name" minlength="1" maxlength="120" required></label>
+          <button>Create album</button><p data-ax-error role="alert"></p>
+        </form>
+        <p ax-if="albums.items.count==0">No albums on this page.</p>
+        <article ax-each="album in albums.items">
+          <a href='{{"/albums/"+album.id}}'>{{album.name}}</a>
+        </article>
+        <a ax-if="albums.hasPrevious" href='{{"/albums?page="+albums.previousPage}}'>Previous</a>
+        <a ax-if="albums.hasNext" href='{{"/albums?page="+albums.nextPage}}'>Next</a>
+      </main>
+    }
+  }
+  page "/albums/{id}" {
+    title "Album";allow [member];
+    query album AlbumById {id route.id;};
+    html {
+      <main>
+        <a href="/albums">All albums</a><h1>{{album.name}}</h1>
+        <p>{{album.photos.count}} loaded photos</p>
+        <ul><li ax-each="photo in album.photos">{{photo.name}}</li></ul>
+        <form ax-action="AddPhoto">
+          <input type="hidden" name="album" value="{{album.id}}">
+          <label>Photo name<input name="name" minlength="1" maxlength="120" required></label>
+          <button>Add photo record</button><p data-ax-error role="alert"></p>
+        </form>
+      </main>
+    }
+  }
+  component AuthLayout {prop title:text;template "components/auth-layout.ax.html";}
+  page "/" {title "Your application";allow [anonymous,member];template "pages/home.ax.html";}
+  page "/login" {title "Sign in";allow [anonymous];guestRedirect "/account";template "pages/login.ax.html";}
+  page "/register" {title "Register";allow [anonymous];guestRedirect "/account";template "pages/register.ax.html";}
+  page "/forgot" {title "Recover access";allow [anonymous,member];template "pages/forgot.ax.html";}
+  page "/reset" {title "Reset password";allow [anonymous,member];template "pages/reset.ax.html";}
+  page "/verify" {title "Verify email";allow [anonymous,member];template "pages/verify.ax.html";}
+  page "/confirm-email" {title "Confirm email change";allow [anonymous,member];template "pages/confirm-email.ax.html";}
+  page "/check-email" {title "Check your email";allow [anonymous,member];template "pages/check-email.ax.html";}
+  page "/account" {title "Your account";allow [member];template "pages/account.ax.html";}
+}
+```
+
+Replace tests/home.json with this isolated application suite:
+
+<!-- file: tests/home.json -->
+```json
+[
+  {"path":"/","status":200,"contains":"Your application"},
+  {"path":"/actions/AddAlbum","method":"POST","actor":{"name":"alice","role":"member"},"input":{"name":"Summer"},"status":200,"save_as":"album"},
+  {"path":"/actions/AddPhoto","method":"POST","actor":{"name":"alice","role":"member"},"input":{"name":"Beach","album":{"$result":"album.id"}},"status":200},
+  {"path":"/albums/{id}","record":"album","actor":{"name":"alice","role":"member"},"status":200,"contains":"Beach"},
+  {"path":"/albums/{id}","record":"album","actor":{"name":"bob","role":"member"},"status":404},
+  {"path":"/albums","actor":{"name":"bob","role":"member"},"status":200,"not_contains":"Summer"}
+]
+```
+
+```sh
+axiom check
+axiom test
+axiom dev
+```
+
+Register at http://localhost:3000/register, then log in and open
+http://localhost:3000/albums. Create an album, open its link and add photo records.
+The test runner uses an isolated database and trusted fixture sessions; test users
+are not production accounts. Development records persist in private local SQLite.
+Business rules, read projections, routes, markup and styles are yours. AXIOM
+supplies checked queries, sessions, policy enforcement, transaction/reference
+validation, action transport, escaping and reactive page refreshes.
+
+
+# Source: 0.0.3-dev.5/services.md
+
+# Available application services
+
+Declare capabilities/contracts in `.ax`; choose operational providers in
+`axiom.config.toml`. Configuration cannot add roles, bypass ownership or downgrade
+an application's malware requirement. Unused services do not need credentials or
+attempt connections. All supported keys are in the [configuration reference](configuration.md).
+
+| Service | Supported choices | Default in a new standard schema-2 app |
+|---|---|---|
+| Database | SQLite, PostgreSQL, MySQL 8.4/InnoDB | SQLite when state is needed |
+| Authentication | Native; OIDC with PostgreSQL | Native provider selected; identity off in public starter |
+| Sessions | Opaque server sessions in the selected DB | No Redis/JWT session server required |
+| Cache | Bounded in-process memory derivation cache | 512 entries, 60 seconds |
+| Files | Private local filesystem; S3-compatible storage | Local, metadata in selected DB |
+| Validation | Configurable PNG/JPEG/WebP/GIF structural decode; basic and mandatory ClamAV policies | Existing/default assets require malware verification |
+| Mail | Private local `log` capture; SMTP | Local capture in development/testing |
+| Background work | Durable DB outbox and internal leased worker | Same process, no queue server |
+| Diagnostics | Local bounded logs, stderr, none | Local in development, stderr production overlay |
+| Third-party integrations | Declared checked HTTP/mail effects; trusted browser libraries | External development delivery disabled |
+
+## Databases and their boundaries
+
+SQLite requires no server/account/credentials. Stateful development initializes a
+new framework-owned private file and receipt; static apps create no database.
+Unowned files and schema mismatches are rejected without conversion. Keep the DB,
+WAL, receipt and auth mail key private and back them up consistently. Production
+initialization is an explicit approved migration. Use local writable disk and a
+single deployment; do not share a SQLite file across network/multi-writer servers.
+
+PostgreSQL requires a supplied server, a separately privileged migration owner
+and restricted runtime account. The runtime role is `axiom_runtime`; the operator
+must provision it and give runtime credentials a login that uses its grants. Use
+an initial migration in an empty dedicated application DB. PostgreSQL retains
+FORCE RLS in addition to checked action execution; runtime credentials must not own
+the schema or bypass RLS. Managed Docker provisioning is not a schema-2 feature.
+
+MySQL requires a supplied reachable MySQL 8.4 service, InnoDB, a separate schema
+owner and CRUD-only runtime grants. It rejects elevated runtime credentials.
+Production connections require verified TLS (`ssl-mode=verify_identity` and trusted
+CA configuration). MySQL DDL commits implicitly: stop writers/back up before
+migration and investigate partial failures. AXIOM never silently moves data when
+you change a provider string.
+
+SQLite/MySQL enforce authorization through checked runtime execution, parameters,
+current identity, tenant/row/field/reference checks and physical constraints. A
+trusted DB/file operator is outside that boundary. This is not an independent
+PostgreSQL-style RLS defense. Portable writes serialize through a global guard and
+cache invalidation uses a global revision. Portable workflows/arithmetic SQL
+predicates and OIDC are rejected; User/Membership references are self/current
+membership only. All three providers support reviewed up/down proposal files, custom operator SQL,
+forward history and explicit rollback. Automatic planning remains conservative:
+nullable non-reference additions and compatible policy/metadata changes. See
+[database migrations](database-migrations.md) for boundaries and recovery.
+
+## Native authentication and sessions
+
+Use `axiom create new-directory --auth` for ordinary editable auth pages. To enable
+existing projects, declare identity/roles/registration, select native in config and author
+forms/pages as shown in the [tutorial](customer-feature.md). There is no command
+that safely merges auth files into an existing clone automatically.
+
+Invitations are the default. With an initialized development DB:
+
+```sh
+axiom identity invite --profile development --email person@example.test --role member
+axiom mail list
+axiom mail show --id MESSAGE_UUID
+```
+
+The invited user opens `/forgot` to prove mailbox ownership and set a password;
+inviting does not send mail automatically. Explicit public registration uses
+`registration public;` in `.ax`; `invitationOnly` and `disabled` are also supported.
+The sole non-operator role is inferred; select `registrationRole` if ambiguous.
+See [registration policies](uploads-and-registration.md). Never grant an operator role through signup.
+Operator commands default to production; use `--profile development` deliberately.
+External DB operator commands need owner credentials; SQLite uses private file/OS
+ownership. Memberships are managed with identity `tenant`, `join`, `leave`.
+
+The native actions implement register, verify/resend, login/logout, forgotten/reset
+password, password change, confirmed email change, deactivate, revoke-all, tenant
+selection and individual session revocation. Operators use `identity activate` to
+reactivate an account. Passwords use salted Argon2id; session IDs/tokens are opaque
+and hashed at rest, with CSRF/Origin checks, expiry, persistent rate limits and
+session rotation/revocation. Add ingress per-client abuse limits for internet use.
+No MFA/passkeys/social login or idle-session timeout is implemented.
+
+GET `/auth/state` establishes/reuses prelogin state and returns CSRF/current user;
+GET `/auth/sessions` lists non-replayable display IDs. GET `/auth/tenants` lists
+active own memberships, and `/tenants` is an optional selector. POST
+`/auth/{action}` accepts JSON or a form, matching Origin, cookies and `csrf`:
+
+| Action | Business fields (plus `csrf`, optional local `redirect`) |
+|---|---|
+| `register`, `login` | `email`, `password` |
+| `forgot`, `resend` | `email` |
+| `verify`, `email-confirm` | `token` |
+| `reset` | `token`, `new_password` |
+| `password` | `password`, `new_password` |
+| `email` | `password`, `email` |
+| `deactivate` | `password` |
+| `revoke`, `logout` | No business fields |
+| `tenant` | `tenant` UUID; must be an existing active membership |
+| `revoke-session` | `session_id` display ID owned by current user |
+
+Unknown fields are rejected. Email/registration/recovery responses are intentionally
+generic. Password/reset/email/account changes revoke sessions as appropriate;
+roles and memberships remain authoritative in the DB, never browser fields.
+Recovery outbox contents are encrypted with `storage/auth/mail.key`. Preserve that
+key with DB backups: missing/replaced keys fail startup rather than discarding jobs.
+Local captured mail contains private plaintext links; it is privileged developer data.
+
+OIDC is optional on PostgreSQL: configure exact issuer/client, invite the matching
+provider subject with `identity invite --issuer ... --subject ...`, and let the
+provider own credential entry. Provider role/email claims do not grant app roles.
+
+## Files: public resources versus private uploads
+
+`public/` is always public, embedded at build time and served at `/public/...`.
+Supported static extensions: png/jpg/jpeg/webp/gif/svg/ico/woff/woff2/css/txt.
+Budgets: 2 MiB/file, 16 MiB total, 256 files. Do not put user uploads or secrets there.
+
+Managed uploads declare their owner and verification contract:
+
+```axiom
+asset Photo on Customer {
+  allow [member];read [member];accepts [png,jpeg];
+  maxSize 1048576;quota 10485760;retention 31536000;
+  verification structural;
+}
+```
+
+The owner entity and read/update policies must exist. Bind `ax-upload="Photo"` to
+an authorized Customer row with an input named `file`. `data photos Photo
+[filename,url,size,content_type,owner];` is a read-only approved/unexpired projection.
+On an owner detail route the binding is restricted to that owner. Downloads use
+protected `/files/{id}`; they recheck authority/checksum and use restrictive headers.
+POST there with CSRF deletes the owned file; custom JS can call it then `refresh()`.
+Remove tracked attachments before deleting the owner.
+
+Structural policies decode PNG/JPEG/WebP/GIF with configurable input, dimensions,
+decoded bytes, animation frame count, deadlines and concurrency. There is no fixed
+8 MiB input ceiling. `verification basic;` explicitly requires basic acceptance
+without structural or antivirus guarantees; `basicAndMalware` adds mandatory ClamAV.
+`structuralAndMalware` requires both; `malware` (the legacy/default) still requires
+ClamAV. Accepted formats also include HEIC/PDF/MP4/ZIP/CSV/TXT/BIN, with the precise
+basic checks and unsupported structural guarantees listed in the
+[upload guide](uploads-and-registration.md). Unsupported requirements fail
+compilation. Scanner errors/limits fail closed in quarantine; configuration cannot
+change a required scan to optional. Anonymous guest uploads remain unsupported.
+
+Local files use private paths, safe identifiers, no traversal/symlink/hardlink
+escape, quotas and cleanup. S3 needs explicit endpoint/bucket/credentials; private
+metadata and authorization remain in the application DB. No public bucket URL
+replaces application authorization. Unsupported asset/backend combinations fail.
+
+## Mail and third-party effects
+
+```axiom
+effect CustomerAdded {
+  mail;to "team@example.test";subject "Customer added";
+  body "A customer was created. Open the application to review it.";
+  attempts 3;
+}
+```
+
+Add `emit CustomerAdded;` to a create/update transition. The checked mail contract
+is queued in the same transaction; a rollback publishes no job. The worker runs
+after commit. Local `log` writes private captured messages, never sends them, and
+`axiom mail list/show` and the separate loopback-only `axiom mail inbox` tool inspect it. No mailbox route is mounted on the application.
+SMTP indicates relay acceptance, not guaranteed final delivery. Mail templates
+support typed plaintext and checked HTML templates; see [mail and templates](mail-and-templates.md).
+
+Parameterized contracts can be emitted from PostgreSQL workflows; ordinary transitions also support typed mail arguments on all databases:
+
+```axiom
+effect SendNotice {
+  input recipient:email;input title:text(1,200);input content:text(1,1000);
+  mail;to input.recipient;subject input.title;body input.content;attempts 3;
+}
+effect RequestIntent {
+  input amount:integer;output reference:text(1,80);
+  http;url "https://provider.example.test/intents";method "POST";
+  bearer "PROVIDER_TOKEN";timeout 5000;maxResponse 65536;
+  idempotency true;attempts 3;
+}
+```
+
+These are adapter contracts, not actual provider accounts. Supply a real endpoint
+with its expected protocol and secret mapping, then emit the declared inputs.
+HTTP methods: GET/POST/PUT/PATCH/DELETE; GET sends query values, others JSON. URLs
+are fixed, redirects/proxies disabled, production requires HTTPS/public resolved
+addresses. Timeout 100–30000 ms; response 1–1048576 bytes; attempts 1–10.
+Outputs are flat checked JSON persisted on the job; they do not automatically
+change entities. There is no arbitrary server code/network/SQL escape hatch.
+
+The durable worker uses leases, bounded retries/backoff and explicit ambiguous
+outcomes. An external provider may accept a request just before a crash; unknown
+outcomes require reconciliation. `idempotency true` asserts provider support, not
+exactly-once delivery. External development effects need explicit delivery opt-in;
+private local capture does not. HTTP delivery is separately gated in schema 2.
+Built-in `/effects` and `/audit` operator HTML panels are PostgreSQL-only.
+
+## Cache, logs and unavailable providers
+
+The derivation cache validates current identity and database revisions; it is not
+a general arbitrary application cache. Each process has its own bounded memory.
+No Redis provider is implemented. Logs use a closed redacted event vocabulary;
+authoritative business/auth audits remain in the DB. Supervisor log retention is
+your responsibility with stderr. No cloud service auto-provisioner, public mailbox,
+external queue provider or privileged plug-in loader is included.
+
+
+# Source: 0.0.3-dev.5/uploads-and-registration.md
+
+# Flexible uploads and registration
+
+This guide describes the current source update. Use a CLI built with this update;
+older 0.0.3-dev.3 archives can still report the old 8 MiB/parser errors. The syntax
+below is checked by the compiler and the provider is selected in configuration.
+
+## Registration is an application policy
+
+```axiom
+identity {
+  enabled true;
+  roles [member];
+  session 604800;
+  registration public;
+}
+```
+
+```toml
+[auth]
+provider = "native"
+```
+
+No `native true;` is required in `.ax`. That legacy option remains accepted for
+compatibility but no longer duplicates provider selection. Your app declares
+identity, roles and registration; TOML selects an adapter that can fulfill them.
+Public AXIOM-managed signup is currently implemented by the native adapter. OIDC
+credential entry/signup stays at its provider, with authoritative local invitations;
+unsupported combinations give an actionable configuration error.
+
+| Policy | Native behavior |
+|---|---|
+| `registration public;` | New users can register without operator invitations; login follows the declared emailVerification mode (required by default) |
+| `registration invitationOnly;` | No public account creation; an operator creates invitations and the invitee uses recovery to prove the mailbox/set a password |
+| `registration disabled;` | The self-registration endpoint rejects requests; operators can still manage accounts, and existing/invited accounts can recover access |
+
+Omitted policy defaults to invitations, except that the older explicit
+`registrationRole member;` syntax retains its public-signup behavior. For public
+registration the sole declared non-operator role is selected automatically. If
+there are multiple choices, choose explicitly:
+
+```axiom
+identity {
+  enabled true;roles [customer,creator,operator];operators [operator];
+  registration public;registrationRole customer;
+}
+```
+
+The role is compiled, never taken from a signup request. Operator/anonymous roles
+are rejected. `registrationRole` conflicts with explicit invitationOnly/disabled.
+The declared verification policy, Argon2id, expiring single-use tokens, CSRF/Origin checks,
+persistent rate limits and session controls still apply. This does not introduce
+MFA/passkeys/social login or external-provider user provisioning.
+
+Use the editable auth starter's `/register`, `/verify`, `/login`, recovery and
+account pages, or author equivalent checked auth forms. Change its invitation-only
+explanatory text when you deliberately enable public signup. Local mail is captured
+privately; production requires a real SMTP relay.
+
+See the [complete authentication reference](native-authentication.md) for required/optional/disabled
+email verification, every form operation, token handling and trusted feature gates.
+
+## Application file policies versus operational capacity
+
+`maxSize` is an application limit in bytes. `accepts` selects what the app accepts.
+`verification` selects the guarantees required before approval. Provider and
+resource settings are separate; operational config cannot downgrade the contract.
+
+```axiom
+asset EventPhoto on Event {
+  allow [member];read [member];accepts [png,jpeg,webp,gif];
+  maxSize 52428800;quota 2147483648;retention 31536000;
+  verification structural;
+}
+asset EventVideo on Event {
+  allow [member];read [member];accepts [mp4];
+  maxSize 2147483648;quota 10737418240;retention 31536000;
+  verification basicAndMalware;
+}
+```
+
+These are declaration examples: define Event, roles and appropriate read/update
+owner policies first. The named upload route `/uploads/EventPhoto/OWNER_UUID`
+selects that exact contract. `ax-upload="EventPhoto"` adds the route/CSRF fields.
+Legacy owner-type upload routes work only when there is one unambiguous policy.
+
+There is no fixed 8 MiB structural or 128 MiB buffered-transfer cap. Limits use
+64-bit counters and signed-64-bit DB byte metadata. Effective incoming size is
+`min(asset.maxSize, uploads.max_file_bytes)`, subject to disk, proxy and storage/
+scanner capacity. Declaring 2 GiB is supported; it does not prove a particular
+provider/deployment can receive or scan 2 GiB. Validation limits also apply to
+an image's decoded content, independently of compressed file size.
+
+### Verification capabilities
+
+| `verification` | Required checks |
+|---|---|
+| `basic` | Declared size/type, known signature or text/opaque policy, ownership, private storage and safe delivery; no structural decoder or antivirus promise |
+| `basicAndMalware` | Basic checks plus mandatory successful ClamAV scan |
+| `structural` | Basic checks plus bounded structural image decode; no antivirus promise |
+| `structuralAndMalware` | Structural checks plus mandatory successful ClamAV scan |
+| `malware` or omitted | Compatibility policy: basic checks plus mandatory ClamAV |
+
+| Format in `accepts` | Basic validation | Structural validation |
+|---|---|---|
+| `png`, `jpeg`, `webp`, `gif` | Signature | Established image decoder; animated PNG/GIF/WebP frames checked with budgets |
+| `heic` | Recognized HEIC-compatible file-type brand | Not implemented |
+| `pdf` | PDF signature | Not implemented; not a PDF sanitizer |
+| `mp4` | Recognized MP4-compatible file-type brand | Not implemented; no transcoding/media parser |
+| `zip` | ZIP signature | Not implemented; no extraction/decompression is performed |
+| `csv` | Matching extension, valid UTF-8, no binary control characters | CSV grammar/column/schema parsing not implemented |
+| `txt` | Matching extension, valid UTF-8, no binary control characters | No additional structural parser |
+| `bin` | Explicit opaque-byte acceptance, attachment-only delivery | Not implemented |
+
+Unsupported structural requirements fail compilation with supported alternatives;
+there is no fallback from structural to basic. Basic acceptance is an explicit
+business/security choice, not a promise that the whole document/media/archive is
+valid. A ZIP bomb is never extracted by AXIOM; if you later extract it elsewhere,
+that processor must enforce its own decompression/file-count/path budgets. No
+custom document/archive/media parser, HEIC decoder or sanitization was added.
+
+Existing scanning contracts stay mandatory. Scanner failures/limits/timeouts leave
+files quarantined. A confirmed malware result rejects the object. Configure
+ClamAV's own stream/scan limits for the sizes you want; AXIOM does not bypass them.
+Opaque files and non-image formats cannot use inline delivery. Managed downloads remain authorized,
+checksum-verified, sandboxed and protected against MIME sniffing.
+
+## Operational transfer and image limits
+
+```toml
+[uploads]
+max_file_bytes = 2147483648
+max_spool_bytes = 4294967296
+max_concurrent_transfers = 4
+max_concurrent_verifications = 2
+upload_timeout_seconds = 300
+verification_timeout_seconds = 120
+max_image_width = 16384
+max_image_height = 16384
+max_decoded_bytes = 134217728
+max_image_frames = 100
+temp_path = "storage/uploads"
+```
+
+These are defaults, not hard-coded business limits. Raise/lower them deliberately
+for your deployment. `max_file_bytes` must fit signed-64-bit metadata/platform
+address limits; staging capacity must cover at least one configured file.
+Concurrency supports 1–64, deadlines 1–86400 seconds, frames 1–10000. Dimensions
+must be positive; decoded-byte allocation must fit platform allocation limits.
+All settings are also listed in the [configuration reference](configuration.md).
+
+Uploads stream to a private temporary file in bounded chunks while hashing and
+checking size. Local publication is atomic. S3 uses established multipart upload
+with bounded in-flight parts (5 MiB parts, at most two in flight), not a full-file
+buffer. Per-process staging accounting includes live verification file leases.
+Application DB quotas are checked transactionally before object publication.
+Provider errors remain fail-closed; configure S3 incomplete-multipart lifecycle
+cleanup for process crashes or uncertain completion/abort outcomes.
+
+Downloads first stream into a bounded private checksum-verified snapshot, recheck
+authority, then stream the snapshot to the client in at most 64 KiB body chunks.
+This costs additional private disk/read I/O, rather than whole-file memory, and
+avoids returning unverified bytes. Transfers share configured concurrency/staging
+budgets. Only file routes use the larger body limits; ordinary forms stay limited
+to 64 KiB (native auth/business actions enforce their own smaller limits). File
+requests allow their configured phases, rather than a fixed 30-second request cap;
+the outer deadline is twice each transfer/verification timeout plus 30 seconds.
+Timeouts/cancellation release owned staging resources; aged crash remnants
+are reclaimed by the internal cleanup worker. Stored files and temporary snapshots
+both need real disk capacity; the staging budget is not a whole-filesystem quota.
+Budgets are per server process, not a distributed disk reservation service.
+
+Image dimensions, decoded bytes, cumulative animation output and frame count are
+checked separately. Decoder allocation limits are library-enforced/best-effort
+for internal allocations; `max_decoded_bytes` is not a hard total-process RSS
+cap. A timed-out blocking decoder cannot be forcibly killed in a Rust thread: its
+verification permit and staging lease stay held until it exits, and it cannot
+approve the file after timeout. Use OS/container CPU/memory limits if you need a
+hard process boundary. Local filesystem I/O depends on the OS; do not use untrusted
+network filesystems for private staging. Proxies/providers may impose lower limits.
+
+### Manual upload requests and guests
+
+A valid authenticated session and same-origin CSRF check are required before file
+bytes consume staging. Send the multipart `csrf` field before `file` (typed forms
+do this automatically), or a valid `X-CSRF-Token` header before the stream.
+Unknown/duplicate fields and unsafe filenames fail. Credentials/roles/tenant IDs
+in arbitrary request fields do not grant permission.
+
+Anonymous guest uploads are **not implemented**. The compiler explicitly rejects
+`allow [anonymous]` for writes; no unauthenticated owner or CSRF bypass was added.
+Public reads can be declared for appropriate unscoped readable owners, while
+uploads stay authenticated. Tenant-scoped anonymous downloads also remain rejected.
+Guest upload capabilities would need a separately secured ownership/abuse model.
+
+## Updating an existing application
+
+Check/build with the matching new CLI and retain a backup/previous executable.
+Operational limits can change in TOML without changing business authority.
+Declaration changes use the backend's reviewed schema hash/migration workflow:
+self-registration mode/default-role and upload size/quota/retention changes are
+supported explicit migrations alongside conservative nullable-field additions.
+When PostgreSQL SQL/schema hashes stay unchanged (for example, file limits alone),
+review/rebuild/redeploy the application contract; no DB alteration is needed.
+SQLite/MySQL bind these policies into their security fingerprint and require
+explicit approved migration. Existing user roles are not changed. Existing object expiration/size records are
+not rewritten; the new size/retention contract applies to new uploads.
+
+Automatic planning blocks asset ownership/roles/accepted types/verification changes.
+A custom reviewed migration must address prior approved files, re-verification and
+policy changes; SQL alone does not perform object scanning. See
+[database migrations](database-migrations.md). Do not reset the DB or edit internal hashes.
+Old PostgreSQL OIDC-only schemas may need a separately reviewed auth-schema extension
+when adopting the new provider-neutral account tables; old generator snapshots are
+not silently migrated. The error preserves existing data and requests review.

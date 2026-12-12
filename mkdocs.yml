@@ -18,6 +18,24 @@ extra_css: [assets/axiom.css]
 extra_javascript: [assets/version.js]
 nav:
   - Versions: index.md
+  - "0.0.3-dev.5":
+      - "Start here": 0.0.3-dev.5/index.md
+      - "Getting started": 0.0.3-dev.5/getting-started.md
+      - "Application language": 0.0.3-dev.5/application-language.md
+      - "Queries and relationships": 0.0.3-dev.5/queries-and-relationships.md
+      - "Your first feature": 0.0.3-dev.5/customer-feature.md
+      - "Modules": 0.0.3-dev.5/modules.md
+      - "Frontend": 0.0.3-dev.5/pages-and-client.md
+      - "Error pages": 0.0.3-dev.5/error-pages.md
+      - "Inline development": 0.0.3-dev.5/inline-development.md
+      - "Native authentication": 0.0.3-dev.5/native-authentication.md
+      - "Mail and templates": 0.0.3-dev.5/mail-and-templates.md
+      - "Architecture": 0.0.3-dev.5/architecture.md
+      - "Services": 0.0.3-dev.5/services.md
+      - "Uploads and registration": 0.0.3-dev.5/uploads-and-registration.md
+      - "Configuration reference": 0.0.3-dev.5/configuration.md
+      - "Database migrations": 0.0.3-dev.5/database-migrations.md
+      - "Testing and deployment": 0.0.3-dev.5/build-and-deploy.md
   - "0.0.3-dev.4":
       - "Start here": 0.0.3-dev.4/index.md
       - "Getting started": 0.0.3-dev.4/getting-started.md
